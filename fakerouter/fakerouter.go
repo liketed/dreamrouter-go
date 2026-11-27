@@ -124,6 +124,7 @@ type Router struct {
 	portWrites  int
 	noTraffic   map[string]bool // network groups that are up but carry no traffic
 	routes      []map[string]any
+	ddns        []map[string]any
 }
 
 // Routes returns the stored static routes.
@@ -230,6 +231,92 @@ func (r *Router) routing(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		r.routes = append(r.routes[:i], r.routes[i+1:]...)
+		classicOK(w, []any{})
+	default:
+		classicErr(w, http.StatusBadRequest, "api.err.InvalidRequest")
+	}
+}
+
+// DynamicDNS returns the stored dynamic DNS entries.
+func (r *Router) DynamicDNS() []map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]map[string]any, len(r.ddns))
+	for i, d := range r.ddns {
+		c := map[string]any{}
+		for k, v := range d {
+			c[k] = v
+		}
+		out[i] = c
+	}
+	return out
+}
+
+// dynamicDNS serves rest/dynamicdns. The real router's own checks on these
+// entries aren't known beyond needing a service and host name, so the fake
+// only checks those; the settings page's rules are in check.DynamicDNS.
+func (r *Router) dynamicDNS(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.authorised(w, req) {
+		return
+	}
+	id := strings.TrimPrefix(strings.TrimPrefix(req.URL.Path, "/proxy/network/api/s/default/rest/dynamicdns"), "/")
+	var body map[string]any
+	if req.Method == http.MethodPost || req.Method == http.MethodPut {
+		_ = json.NewDecoder(req.Body).Decode(&body)
+	}
+	invalid := func(d map[string]any) bool {
+		s, _ := d["service"].(string)
+		h, _ := d["host_name"].(string)
+		return s == "" || h == ""
+	}
+	find := func() int {
+		for i, d := range r.ddns {
+			if d["_id"] == id {
+				return i
+			}
+		}
+		return -1
+	}
+	switch {
+	case req.Method == http.MethodGet:
+		classicOK(w, r.ddns)
+	case req.Method == http.MethodPost && id == "":
+		if invalid(body) {
+			classicErr(w, http.StatusBadRequest, "api.err.InvalidPayload")
+			return
+		}
+		body["_id"] = r.id()
+		body["site_id"] = "default"
+		r.ddns = append(r.ddns, body)
+		classicOK(w, []map[string]any{body})
+	case req.Method == http.MethodPut:
+		i := find()
+		if i < 0 {
+			classicErr(w, http.StatusBadRequest, "api.err.IdInvalid")
+			return
+		}
+		merged := map[string]any{}
+		for k, v := range r.ddns[i] {
+			merged[k] = v
+		}
+		for k, v := range body {
+			merged[k] = v
+		}
+		if invalid(merged) {
+			classicErr(w, http.StatusBadRequest, "api.err.InvalidPayload")
+			return
+		}
+		r.ddns[i] = merged
+		classicOK(w, []map[string]any{merged})
+	case req.Method == http.MethodDelete:
+		i := find()
+		if i < 0 {
+			classicErr(w, http.StatusBadRequest, "api.err.IdInvalid")
+			return
+		}
+		r.ddns = append(r.ddns[:i], r.ddns[i+1:]...)
 		classicOK(w, []any{})
 	default:
 		classicErr(w, http.StatusBadRequest, "api.err.InvalidRequest")
@@ -1048,6 +1135,8 @@ func New() *Router {
 		"x_passphrase": "home-password", "networkconf_id": NetworkID, "wlan_bands": []any{"2g", "5g", "6g"}}}
 	r.schedule = map[string]any{"_id": "set-super-mgmt", "key": "super_mgmt", "autobackup_enabled": true,
 		"autobackup_cron_expr": "30 0 1 * *", "autobackup_timezone": "Europe/Dublin", "autobackup_days": 0}
+	mux.HandleFunc("/proxy/network/api/s/default/rest/dynamicdns", r.dynamicDNS)
+	mux.HandleFunc("/proxy/network/api/s/default/rest/dynamicdns/", r.dynamicDNS)
 	mux.HandleFunc("/proxy/network/api/s/default/rest/routing", r.routing)
 	mux.HandleFunc("/proxy/network/api/s/default/rest/routing/", r.routing)
 	mux.HandleFunc("/proxy/network/api/s/default/rest/portforward", r.portForwards)

@@ -16,8 +16,8 @@ go get github.com/liketed/dreamrouter-go
 
 | Package | Contents |
 |---|---|
-| [`unifi`](unifi) | API client: login (with retries while the router's login limit is reached), static DNS records, clients (DHCP reservations, device DNS names, names and notes, blocking), connected and recently seen devices, port forwarding rules, backups and restores (with the automatic backup schedule), SSH settings, networks (VLANs) and Wi-Fi networks, internet connections (WAN) and port roles, static routes, the router's status (`GetStatus`: versions, internet, load, clients, firmware, speed test), current DHCP leases, networks and their DHCP settings. Optional shared cache for concurrent readers. |
-| [`check`](check) | Validation that mirrors the router's rules: DNS records of every type (per field or as a single error), MAC and IPv4 addresses, which network a reserved IP belongs to, network boot / TFTP values, and port forwards (including the conflicts the router doesn't check). |
+| [`unifi`](unifi) | API client: login (with retries while the router's login limit is reached), static DNS records, clients (DHCP reservations, device DNS names, names and notes, blocking), connected and recently seen devices, port forwarding rules, backups and restores (with the automatic backup schedule), SSH settings, networks (VLANs) and Wi-Fi networks, internet connections (WAN) and port roles, static routes, dynamic DNS, the router's status (`GetStatus`: versions, internet, load, clients, firmware, speed test), current DHCP leases, networks and their DHCP settings. Optional shared cache for concurrent readers. |
+| [`check`](check) | Validation that mirrors the router's rules: DNS records of every type (per field or as a single error), MAC and IPv4 addresses, which network a reserved IP belongs to, network boot / TFTP values, port forwards (including the conflicts the router doesn't check), static routes and dynamic DNS entries. |
 | [`fakerouter`](fakerouter) | An in-memory fake of the router's API for tests, with the router's error codes and login limit. |
 
 ## Example
@@ -66,6 +66,37 @@ func main() {
 	}
 }
 ```
+
+### Dynamic DNS
+
+```go
+// List the entries (passwords included).
+entries, err := c.ListDynamicDNS(ctx)
+
+// Create one: DuckDNS takes the account token as the login.
+d := unifi.DynamicDNS{
+	Service:  "duckdns",
+	HostName: "home.duckdns.org",
+	Login:    os.Getenv("DUCKDNS_TOKEN"),
+	Password: "unused", // ignored by DuckDNS, but required
+	// Interface defaults to "wan"; Server is only for "custom".
+}
+if err := check.DynamicDNS(&d, entries); err != nil {
+	log.Fatal(err)
+}
+d, err = c.CreateDynamicDNS(ctx, d)
+
+// Change fields of an entry, e.g. a new token.
+d, err = c.UpdateDynamicDNS(ctx, d.ID, map[string]any{"login": newToken})
+
+// Delete it.
+err = c.DeleteDynamicDNS(ctx, d.ID)
+```
+
+`unifi.DynamicDNSServices` lists the services the settings page offers (`duckdns`,
+`cloudflare`, `noip`, `dynv6`, `custom`, …). A Cloudflare entry is
+`{Service: "cloudflare", HostName: "home.example.com", Login: "example.com", Password: apiToken}`;
+a custom one sets `Server`, e.g. `www.duckdns.org/update?domains=%h&token=%p&ip=%i`.
 
 ## Things to know about the router
 
@@ -145,6 +176,16 @@ These are behaviours of the router itself, found while building drctl and the pr
   to its own networks, duplicate networks, distances (1–255) and default routes, but
   accepts next hops it can't reach, itself as next hop, and duplicate names. Use
   `check.StaticRoute` first.
+- **Dynamic DNS** (`rest/dynamicdns`: `interface` `wan`…`wan11`, `service`, `host_name`,
+  `login`, `x_password`, `server`): the router runs inadyn for each entry, writing
+  `/run/ddns-<iface>-inadyn.conf` (e.g. `ppp0` for PPPoE) and restarting it a few seconds
+  after a change; its log is `journalctl -t inadyn`. **For DuckDNS the token goes in
+  `login`**: inadyn's duckdns plugin sends the username as `token=` and ignores the
+  password, which still can't be empty. Use the full name (`home.duckdns.org`): with a bare
+  `home` inadyn can't resolve it to compare addresses and forces an update every run. For
+  Cloudflare `login` is the zone name and `x_password` an API token. The settings page
+  refuses duplicates and empty logins or passwords; use `check.DynamicDNS` first.
+  Lists include each entry's login and password in full, so treat them as secrets.
 - **Status** (`GetStatus`) combines `stat/health`, `stat/sysinfo` and the router's entry
   in `stat/device`. Some numbers come as strings (CPU `"13.9"`), others as numbers, and
   the access point and switch counts include the router's built-in Wi-Fi and switch.
