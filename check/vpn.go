@@ -15,6 +15,10 @@ var privateRanges = []netip.Prefix{
 	netip.MustParsePrefix("192.168.0.0/16"),
 }
 
+// routerTCPPorts are TCP ports the router's own services listen on, on every
+// interface (nginx serves the web UI on 443 at 0.0.0.0).
+var routerTCPPorts = map[int]string{22: "SSH", 80: "the web UI", 443: "the web UI", 8443: "the Network application"}
+
 // MinPreSharedKey is the shortest IPsec pre-shared key L2TPServer accepts.
 // Every user shares the key, and a captured handshake can be attacked
 // offline, so it should be long and random.
@@ -285,4 +289,66 @@ func FreeWireGuardAddress(srv unifi.VPNServer, users []unifi.WireGuardUser) (str
 		}
 	}
 	return "", fmt.Errorf("the WireGuard server %q has no free addresses left", srv.Name)
+}
+
+// OpenVPNServer checks a new or changed OpenVPN server against the router's
+// networks and VPN servers: a name no other network has, a subnet as for
+// L2TPServer, a port from 1 to 65535 and protocol ("UDP" or "TCP", in any case) no other
+// VPN server on the connection uses (WireGuard servers use UDP), an internet
+// connection, at most two IPv4 DNS servers, and only one OpenVPN server. It
+// trims the fields, writes the protocol as the router wants it, and fills in
+// Interface "wan" and Protocol "UDP".
+func OpenVPNServer(s *unifi.OpenVPNServerSpec, id string, networks []unifi.Network, servers []unifi.VPNServer) error {
+	s.Name = strings.TrimSpace(s.Name)
+	s.Interface = strings.ToLower(strings.TrimSpace(s.Interface))
+	s.Protocol = strings.ToUpper(strings.TrimSpace(s.Protocol))
+	if s.Interface == "" {
+		s.Interface = "wan"
+	}
+	if s.Protocol == "" {
+		s.Protocol = unifi.OpenVPNUDP
+	}
+	if s.Name == "" || len(s.Name) > 32 {
+		return fmt.Errorf("a VPN server needs a name of 1 to 32 characters")
+	}
+	for _, n := range networks {
+		if n.ID != id && strings.EqualFold(n.Name, s.Name) {
+			return fmt.Errorf("a network named %q already exists", n.Name)
+		}
+	}
+	for _, o := range servers {
+		if o.ID != id && o.VPNType == unifi.VPNTypeOpenVPN {
+			return fmt.Errorf("the router has an OpenVPN server already (%q); it allows only one", o.Name)
+		}
+	}
+	subnet, err := vpnSubnet(s.Subnet, id, networks)
+	if err != nil {
+		return err
+	}
+	s.Subnet = subnet
+	if s.Protocol != unifi.OpenVPNUDP && s.Protocol != unifi.OpenVPNTCP {
+		return fmt.Errorf("protocol %q must be UDP or TCP", s.Protocol)
+	}
+	if s.Port < 1 || s.Port > 65535 {
+		return fmt.Errorf("port %d must be from 1 to 65535 (OpenVPN usually uses 1194)", s.Port)
+	}
+	if why, ok := routerTCPPorts[s.Port]; ok && s.Protocol == unifi.OpenVPNTCP {
+		return fmt.Errorf("TCP port %d is the router's own (%s): an OpenVPN server can't listen on it, and the firewall would let the internet reach the router's service instead; use another, e.g. 1194", s.Port, why)
+	}
+	if !wanInterface.MatchString(s.Interface) {
+		return fmt.Errorf("interface %q must be an internet connection: wan, wan2, … wan11", s.Interface)
+	}
+	for _, o := range servers {
+		if o.ID == id || o.Interface() != s.Interface || o.LocalPort != s.Port {
+			continue
+		}
+		proto := o.Protocol
+		if o.VPNType == unifi.VPNTypeWireGuard {
+			proto = unifi.OpenVPNUDP
+		}
+		if proto == s.Protocol {
+			return fmt.Errorf("the VPN server %q already uses %s port %d on %s", o.Name, s.Protocol, s.Port, s.Interface)
+		}
+	}
+	return vpnDNS(s.DNS)
 }

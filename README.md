@@ -298,6 +298,20 @@ These are behaviours of the router itself, found while building drctl and the pr
   `wireguard_local_wan_ip` `any` and `vpn_binding_mode` `interface` (what the page uses for
   `any` on PPPoE). They need no RADIUS server, and a router can have several. Enabled, the
   router creates `wgsrvN` a few seconds later and listens on the connection's address.
+- **OpenVPN servers** are `remote-user-vpn` networks with `vpn_type` `openvpn-server`,
+  `local_port`, `vpn_protocol` **`TCP` or `UDP` in capitals** (lower case is refused as
+  `api.err.InvalidPayload`; the log says "Pattern not matched"), `openvpn_interface`,
+  `openvpn_local_wan_ip`, `openvpn_compression_disabled` and `radiusprofile_id`: users are
+  the RADIUS users, the same as L2TP's, so the RADIUS server must be on. The router makes a
+  CA, server and shared client certificates, and serves the clients' file at
+  `/v2/api/site/{site}/vpn/openvpn/{id}/configuration` (plain text); right after creating a
+  server the file comes without them for a few seconds (`OpenVPNClientConfig` waits). Its
+  server pushes only a route to the LAN and DNS: add `redirect-gateway def1`
+  (`OpenVPNFullTunnel`), or iPhones and Macs don't resolve LAN names. TCP 22, 80, 443 and
+  8443 are the router's own (nginx listens on 443 on every interface): `check.OpenVPNServer`
+  refuses them. The server is configured with `reneg-sec 0`, and passwords are checked only
+  when a client connects: deleting a user doesn't end its open session (disabling the server
+  does).
 - **WireGuard users** (`/v2/api/site/{site}/wireguard/{server}/users`: `POST …/users/batch`
   adds, `PUT …/users/batch` replaces, `POST …/users/batch_delete` takes IDs) have `name` (up
   to 32 characters), `interface_ip`, `public_key`, `preshared_key` and `allowed_ips`. The

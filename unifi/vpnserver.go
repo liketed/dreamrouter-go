@@ -18,7 +18,7 @@ const (
 const PurposeRemoteUserVPN = "remote-user-vpn"
 
 // VPNServer is a VPN server for remote users (Settings → VPN → VPN
-// Server): L2TP or WireGuard (VPNType). The router stores it as a network with purpose remote-user-vpn:
+// Server): L2TP, WireGuard or OpenVPN (VPNType). The router stores it as a network with purpose remote-user-vpn:
 // Subnet is the router's address on the network VPN clients join, and
 // clients get addresses from DHCPStart to DHCPStop.
 //
@@ -48,6 +48,12 @@ type VPNServer struct {
 	WireGuardPublicKey  string `json:"wireguard_public_key"`    // the server's, which clients need
 	BindingMode         string `json:"vpn_binding_mode"`        // "interface", "static" or "any"
 
+	// OpenVPN (and LocalPort).
+	OpenVPNInterface    string `json:"openvpn_interface"`
+	OpenVPNLocalWANIP   string `json:"openvpn_local_wan_ip"`
+	Protocol            string `json:"vpn_protocol"` // "UDP" or "TCP"
+	CompressionDisabled bool   `json:"openvpn_compression_disabled"`
+
 	// L2TP.
 	L2TPInterface    string `json:"l2tp_interface"`    // "wan", "wan2", …
 	L2TPLocalWANIP   string `json:"l2tp_local_wan_ip"` // "any", or one of the connection's addresses
@@ -59,8 +65,11 @@ type VPNServer struct {
 
 // Interface is the internet connection the server listens on.
 func (s VPNServer) Interface() string {
-	if s.VPNType == VPNTypeWireGuard {
+	switch s.VPNType {
+	case VPNTypeWireGuard:
 		return s.WireGuardInterface
+	case VPNTypeOpenVPN:
+		return s.OpenVPNInterface
 	}
 	return s.L2TPInterface
 }

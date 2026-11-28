@@ -128,6 +128,7 @@ type Router struct {
 	radiusUsers []map[string]any
 	radius      map[string]any // the radius setting; nil until set
 	wgUsers     []map[string]any
+	ovpnFetches map[string]int
 }
 
 // Routes returns the stored static routes.
@@ -394,6 +395,41 @@ func (r *Router) staticObject(v map[string]any) http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(v)
 	}
+}
+
+func (r *Router) portSuggest(w http.ResponseWriter, req *http.Request) {
+	ports := map[string][]int{"wireguard": {51820, 51821, 51822}, "openvpn": {1194, 1195}}[req.URL.Query().Get("service")]
+	r.staticObject(map[string]any{"available_ports": ports})(w, req)
+}
+
+// openVPNConfig serves vpn/openvpn/{id}/configuration: a client
+// configuration as plain text, as the router makes it.
+func (r *Router) openVPNConfig(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.authorised(w, req) {
+		return
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, "/proxy/network/v2/api/site/default/vpn/openvpn/"), "/configuration")
+	for _, n := range r.networks {
+		if n["_id"] == id && n["vpn_type"] == "openvpn-server" {
+			w.Header().Set("Content-Type", "application/x-openvpn-profile")
+			// The first request gets the file without certificates, as the
+			// router gives it before it has made them.
+			r.ovpnFetches[id]++
+			pem := ""
+			if r.ovpnFetches[id] > 1 {
+				pem = "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n"
+			}
+			key := strings.ReplaceAll(pem, "CERTIFICATE", "PRIVATE KEY")
+			fmt.Fprintf(w, "client\ndev tun\nproto %v\nremote 203.0.113.7 %v\nauth-user-pass\ncipher AES-256-CBC\n<ca>\n%s</ca>\n<cert>\n%s</cert>\n<key>\n%s</key>\n",
+				strings.ToLower(fmt.Sprint(n["vpn_protocol"])), n["local_port"], pem, pem, key)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusNotFound)
+	_ = json.NewEncoder(w).Encode(map[string]any{"errorCode": 404, "message": "api.err.NotFound"})
 }
 
 // wireGuardUsers serves wireguard/{server}/users (GET), users/batch (POST
@@ -1410,7 +1446,7 @@ func (r *Router) activeLeases(w http.ResponseWriter, req *http.Request) {
 
 // New starts a fake router with one network, "Default", 192.168.1.1/24.
 func New() *Router {
-	r := &Router{sessions: map[string]bool{}, networks: []map[string]any{
+	r := &Router{sessions: map[string]bool{}, ovpnFetches: map[string]int{}, networks: []map[string]any{
 		{"_id": NetworkID, "name": "Default", "purpose": "corporate", "ip_subnet": "192.168.1.1/24", "attr_no_delete": true,
 			"dhcpd_enabled": true, "dhcpd_start": "192.168.1.6", "dhcpd_stop": "192.168.1.254", "domain_name": "localdomain"},
 		{"_id": "net-wan", "name": "Internet 1", "purpose": "wan", "attr_no_delete": true, "wan_networkgroup": "WAN",
@@ -1457,7 +1493,8 @@ func New() *Router {
 		{"_id": "radius-uid", "name": "UID", "attr_no_delete": false},
 	}, true))
 	mux.HandleFunc("/proxy/network/v2/api/site/default/radius/users", r.radiusUsersHandler)
-	mux.HandleFunc("/proxy/network/v2/api/site/default/network/port-suggest", r.staticObject(map[string]any{"available_ports": []int{51820, 51821, 51822}}))
+	mux.HandleFunc("/proxy/network/v2/api/site/default/network/port-suggest", r.portSuggest)
+	mux.HandleFunc("/proxy/network/v2/api/site/default/vpn/openvpn/", r.openVPNConfig)
 	mux.HandleFunc("/proxy/network/v2/api/site/default/wireguard/", r.wireGuardUsers)
 	mux.HandleFunc("/proxy/network/v2/api/site/default/radius/users/", r.radiusUsersHandler)
 	mux.HandleFunc("/proxy/network/api/s/default/rest/dynamicdns/", r.dynamicDNS)
@@ -1801,7 +1838,11 @@ func (r *Router) networkCollection(w http.ResponseWriter, req *http.Request) {
 	// The router's own checks on a new network. Like the router, it accepts
 	// duplicate names and public subnets.
 	vpn := n["purpose"] == "remote-user-vpn"
-	if vpn && n["vpn_type"] == "l2tp-server" && (r.radius == nil || r.radius["enabled"] != true) {
+	if p, ok := n["vpn_protocol"]; ok && p != "TCP" && p != "UDP" {
+		classicErr(w, http.StatusBadRequest, "api.err.InvalidPayload") // the router's pattern: upper case only
+		return
+	}
+	if vpn && (n["vpn_type"] == "l2tp-server" || n["vpn_type"] == "openvpn-server") && (r.radius == nil || r.radius["enabled"] != true) {
 		classicErr(w, http.StatusBadRequest, "api.err.RadiusServerNotEnabled")
 		return
 	}
