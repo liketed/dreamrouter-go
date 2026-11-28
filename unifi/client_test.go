@@ -867,3 +867,35 @@ func TestRoutes(t *testing.T) {
 		t.Fatalf("deleting again: %v", err)
 	}
 }
+
+func TestDynamicDNS(t *testing.T) {
+	r := fakerouter.New()
+	defer r.Close()
+	c := newClient(t, r, nil)
+	ctx := context.Background()
+	if list, err := c.ListDynamicDNS(ctx); err != nil || len(list) != 0 {
+		t.Fatalf("ListDynamicDNS = %v, %v", list, err)
+	}
+	d, err := c.CreateDynamicDNS(ctx, unifi.DynamicDNS{Service: "duckdns", HostName: "example", Login: "tok-1", Password: "unused"})
+	if err != nil || d.ID == "" || d.Interface != "wan" || d.Login != "tok-1" {
+		t.Fatalf("CreateDynamicDNS = %+v, %v", d, err)
+	}
+	if stored := r.DynamicDNS(); len(stored) != 1 || stored[0]["login"] != "tok-1" || stored[0]["server"] != "" {
+		t.Fatalf("stored = %v", stored)
+	}
+	if _, err := c.CreateDynamicDNS(ctx, unifi.DynamicDNS{Service: "duckdns"}); !unifi.HasCode(err, "api.err.InvalidPayload") {
+		t.Fatalf("no host name: %v", err)
+	}
+	if u, err := c.UpdateDynamicDNS(ctx, d.ID, map[string]any{"login": "tok-2"}); err != nil || u.Login != "tok-2" || u.HostName != "example" {
+		t.Fatalf("update: %+v %v", u, err)
+	}
+	if list, err := c.ListDynamicDNS(ctx); err != nil || len(list) != 1 || list[0].Login != "tok-2" {
+		t.Fatalf("ListDynamicDNS after update = %v, %v", list, err)
+	}
+	if err := c.DeleteDynamicDNS(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DeleteDynamicDNS(ctx, d.ID); !unifi.IsNotFound(err) {
+		t.Fatalf("deleting again: %v", err)
+	}
+}
