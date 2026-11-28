@@ -18,7 +18,7 @@ const (
 const PurposeRemoteUserVPN = "remote-user-vpn"
 
 // VPNServer is a VPN server for remote users (Settings → VPN → VPN
-// Server). The router stores it as a network with purpose remote-user-vpn:
+// Server): L2TP or WireGuard (VPNType). The router stores it as a network with purpose remote-user-vpn:
 // Subnet is the router's address on the network VPN clients join, and
 // clients get addresses from DHCPStart to DHCPStop.
 //
@@ -40,6 +40,14 @@ type VPNServer struct {
 	DNS1       string `json:"dhcpd_dns_1"`
 	DNS2       string `json:"dhcpd_dns_2"`
 
+	// WireGuard.
+	LocalPort           int    `json:"local_port"`              // UDP port clients connect to
+	WireGuardInterface  string `json:"wireguard_interface"`     // "wan", "wan2", …
+	WireGuardLocalWANIP string `json:"wireguard_local_wan_ip"`  // "any", or one of the connection's addresses
+	WireGuardPrivateKey string `json:"x_wireguard_private_key"` // the server's
+	WireGuardPublicKey  string `json:"wireguard_public_key"`    // the server's, which clients need
+	BindingMode         string `json:"vpn_binding_mode"`        // "interface", "static" or "any"
+
 	// L2TP.
 	L2TPInterface    string `json:"l2tp_interface"`    // "wan", "wan2", …
 	L2TPLocalWANIP   string `json:"l2tp_local_wan_ip"` // "any", or one of the connection's addresses
@@ -47,6 +55,14 @@ type VPNServer struct {
 	RADIUSProfileID  string `json:"radiusprofile_id"`
 	AllowWeakCiphers bool   `json:"l2tp_allow_weak_ciphers"` // for old clients
 	RequireMSCHAPv2  bool   `json:"require_mschapv2"`
+}
+
+// Interface is the internet connection the server listens on.
+func (s VPNServer) Interface() string {
+	if s.VPNType == VPNTypeWireGuard {
+		return s.WireGuardInterface
+	}
+	return s.L2TPInterface
 }
 
 // DNS returns the DNS servers handed to clients; none means the router.

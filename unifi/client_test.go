@@ -1071,3 +1071,52 @@ func TestSavedSession(t *testing.T) {
 		t.Fatalf("after logout: %v, logins %d", err, r.Logins())
 	}
 }
+
+func TestWireGuardServerAndUsers(t *testing.T) {
+	r := fakerouter.New()
+	defer r.Close()
+	c := newClient(t, r, nil)
+	ctx := context.Background()
+	port, err := c.SuggestWireGuardPort(ctx)
+	if err != nil || port != 51820 {
+		t.Fatalf("SuggestWireGuardPort = %d, %v", port, err)
+	}
+	// WireGuard needs no RADIUS server.
+	s, err := c.CreateWireGuardServer(ctx, unifi.WireGuardServerSpec{Name: "WireGuard", Enabled: true, Subnet: "192.168.4.1/24", Port: port})
+	if err != nil || s.VPNType != unifi.VPNTypeWireGuard || s.LocalPort != 51820 || s.WireGuardInterface != "wan" || s.Interface() != "wan" ||
+		s.WireGuardLocalWANIP != "any" || s.BindingMode != "interface" || s.DHCPStart != "192.168.4.2" {
+		t.Fatalf("CreateWireGuardServer = %+v, %v", s, err)
+	}
+	if pub, err := unifi.WireGuardPublicKey(s.WireGuardPrivateKey); err != nil || pub != s.WireGuardPublicKey {
+		t.Fatalf("server keys don't match: %v %v", pub, err)
+	}
+	priv, pub, err := unifi.NewWireGuardKeyPair()
+	if err != nil || len(priv) != 44 || len(pub) != 44 {
+		t.Fatalf("NewWireGuardKeyPair = %q %q %v", priv, pub, err)
+	}
+	psk, _ := unifi.NewWireGuardPresharedKey()
+	users, err := c.CreateWireGuardUsers(ctx, s.ID, []unifi.WireGuardUser{{Name: "anne-phone", InterfaceIP: "192.168.4.2", PublicKey: pub, PresharedKey: psk}})
+	if err != nil || len(users) != 1 || users[0].ID == "" || users[0].NetworkID != s.ID || users[0].PresharedKey != psk {
+		t.Fatalf("CreateWireGuardUsers = %+v, %v", users, err)
+	}
+	if stored := r.WireGuardUsers(); stored[0]["private_key"] != nil {
+		t.Fatalf("the client's private key reached the router: %v", stored[0])
+	}
+	_, pub2, _ := unifi.NewWireGuardKeyPair()
+	users[0].PublicKey = pub2
+	if up, err := c.UpdateWireGuardUsers(ctx, s.ID, users); err != nil || up[0].PublicKey != pub2 {
+		t.Fatalf("UpdateWireGuardUsers = %+v, %v", up, err)
+	}
+	if list, err := c.ListWireGuardUsers(ctx, s.ID); err != nil || len(list) != 1 {
+		t.Fatalf("ListWireGuardUsers = %v, %v", list, err)
+	}
+	if err := c.DeleteWireGuardUsers(ctx, s.ID, []string{users[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := c.ListWireGuardUsers(ctx, s.ID); len(list) != 0 {
+		t.Fatalf("not deleted: %v", list)
+	}
+	if err := c.DeleteVPNServer(ctx, s.ID); err != nil {
+		t.Fatal(err)
+	}
+}
