@@ -158,6 +158,11 @@ These are behaviours of the router itself, found while building drctl and the pr
   (`success.login.limit.count` in `/usr/lib/ulp-go/config.props`, reset by firmware
   updates). Reuse one `Client`: it logs in once and keeps the session. With
   `LoginRetryTimeout`, it waits and retries when the limit is reached.
+- **Saved sessions.** `Client.Session()` returns the session (the `TOKEN` cookie and CSRF
+  token) once logged in; pass it as `Config.Session` to a later client to skip the login.
+  If the router has ended it, the client logs in again, or without a `Password` returns
+  `ErrSessionEnded`. `Client.Logout` ends it on the router. A saved session is as good as
+  the password until it ends: store it like one.
 - **No single-record reads.** The API can only list all DNS records (or clients), so
   `GetDNS` and `GetClient` list and search. Set `CacheTTL` when many readers run at once.
 - **Record types:** A, AAAA, CNAME, MX, NS, SRV and TXT. NS values are IP addresses: the

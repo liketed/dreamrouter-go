@@ -3,6 +3,7 @@ package unifi_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -1013,5 +1014,60 @@ func TestWANStatusOf(t *testing.T) {
 	}
 	if _, err := c.WANStatusOf(ctx, "wan3"); err == nil {
 		t.Fatal("wan3 accepted")
+	}
+}
+
+func TestSavedSession(t *testing.T) {
+	r := fakerouter.New()
+	defer r.Close()
+	ctx := context.Background()
+	c := newClient(t, r, nil)
+	if _, ok := c.Session(); ok {
+		t.Fatal("a session before logging in")
+	}
+	if _, err := c.ListNetworks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s, ok := c.Session()
+	if !ok || s.Cookies["TOKEN"] == "" || s.CSRF == "" || r.Logins() != 1 {
+		t.Fatalf("Session = %+v %v, logins %d", s, ok, r.Logins())
+	}
+	// A new client with the saved session doesn't log in, even for writes.
+	c2 := newClient(t, r, func(cfg *unifi.Config) { cfg.Session = &s })
+	if _, err := c2.CreateRADIUSUsers(ctx, []unifi.RADIUSUser{unifi.NewL2TPUser("anne", "password123")}); err != nil {
+		t.Fatal(err)
+	}
+	if r.Logins() != 1 {
+		t.Fatalf("logged in again: %d", r.Logins())
+	}
+	// An ended session: the client logs in again by itself.
+	r.EndSessions()
+	c3 := newClient(t, r, func(cfg *unifi.Config) { cfg.Session = &s })
+	if _, err := c3.ListNetworks(ctx); err != nil || r.Logins() != 2 {
+		t.Fatalf("after the session ended: %v, logins %d", err, r.Logins())
+	}
+	// Without a password, an ended session is an error, not a login.
+	r.EndSessions()
+	c5, err := unifi.New(unifi.Config{Host: r.Host(), Username: fakerouter.Username, InsecureSkipVerify: true, Session: &s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c5.ListNetworks(ctx); !errors.Is(err, unifi.ErrSessionEnded) || r.Logins() != 2 {
+		t.Fatalf("no password: %v, logins %d", err, r.Logins())
+	}
+	if _, err := c3.ListNetworks(ctx); err != nil || r.Logins() != 3 {
+		t.Fatalf("relogin: %v, logins %d", err, r.Logins())
+	}
+	// Logout ends it on the router.
+	s3, _ := c3.Session()
+	if err := c3.Logout(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c3.Session(); ok {
+		t.Fatal("still a session after logout")
+	}
+	c4 := newClient(t, r, func(cfg *unifi.Config) { cfg.Session = &s3 })
+	if _, err := c4.ListNetworks(ctx); err != nil || r.Logins() != 4 {
+		t.Fatalf("after logout: %v, logins %d", err, r.Logins())
 	}
 }

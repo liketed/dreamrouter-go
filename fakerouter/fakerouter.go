@@ -1280,6 +1280,7 @@ func New() *Router {
 	}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/auth/login", r.login)
+	mux.HandleFunc("/api/auth/logout", r.logout)
 	mux.HandleFunc("/proxy/network/v2/api/site/default/static-dns", r.dnsCollection)
 	mux.HandleFunc("/proxy/network/v2/api/site/default/static-dns/", r.dnsItem)
 	mux.HandleFunc("/proxy/network/v2/api/site/default/active-leases", r.activeLeases)
@@ -1486,6 +1487,29 @@ func (r *Router) login(w http.ResponseWriter, req *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: token, Path: "/"})
 	w.Header().Set("X-CSRF-Token", "csrf-1")
 	writeJSON(w, http.StatusOK, map[string]any{"username": Username})
+}
+
+// Logins returns how many logins succeeded.
+func (r *Router) Logins() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.logins
+}
+
+// EndSessions ends every session, as the router does when they expire.
+func (r *Router) EndSessions() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sessions = map[string]bool{}
+}
+
+func (r *Router) logout(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, err := req.Cookie("TOKEN"); err == nil {
+		delete(r.sessions, c.Value)
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 func (r *Router) authorised(w http.ResponseWriter, req *http.Request) bool {
