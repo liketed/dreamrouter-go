@@ -66,6 +66,7 @@ const (
 	CodeWANPriorityExists         = "api.err.WanFailOverPriorityAlreadyExists"
 	CodeRouteToConnectedNetwork   = "api.err.NoRoutesToDirectlyConnectedNetworks"
 	CodeRouteNetworkExists        = "api.err.DestinationNetworkExisted"
+	CodeRADIUSServerNotEnabled    = "api.err.RadiusServerNotEnabled"
 	CodeLoginLimitReached         = "AUTHENTICATION_FAILED_LIMIT_REACHED"
 	CodeInvalidUsernameOrPassword = "AUTHENTICATION_FAILED_INVALID_CREDENTIALS"
 )
@@ -396,6 +397,8 @@ func describeCode(code string) string {
 		return "the file is not a valid backup of the Network application"
 	case CodePortRangeSizeMismatch:
 		return "the port and forward port ranges must be the same size"
+	case CodeRADIUSServerNotEnabled:
+		return "the router's RADIUS server must be enabled first, for the VPN server's local users"
 	}
 	return code
 }

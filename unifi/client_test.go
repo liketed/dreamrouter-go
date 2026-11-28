@@ -899,3 +899,119 @@ func TestDynamicDNS(t *testing.T) {
 		t.Fatalf("deleting again: %v", err)
 	}
 }
+
+func TestL2TPServerAndUsers(t *testing.T) {
+	r := fakerouter.New()
+	defer r.Close()
+	c := newClient(t, r, nil)
+	ctx := context.Background()
+	if list, err := c.ListVPNServers(ctx); err != nil || len(list) != 0 {
+		t.Fatalf("ListVPNServers = %v, %v", list, err)
+	}
+	spec := unifi.L2TPServerSpec{Name: "L2TP", Subnet: "192.168.3.1/24", PreSharedKey: "0123456789abcdefXYZ", DNS: []string{"1.1.1.1"}}
+	// Local users need the router's RADIUS server, which is off at first.
+	if rs, err := c.GetRADIUSServer(ctx); err != nil || rs.Enabled || rs.AuthPort != 1812 {
+		t.Fatalf("GetRADIUSServer = %+v, %v", rs, err)
+	}
+	if _, err := c.CreateL2TPServer(ctx, spec); !unifi.HasCode(err, unifi.CodeRADIUSServerNotEnabled) {
+		t.Fatalf("without RADIUS: %v", err)
+	}
+	rs := unifi.DefaultRADIUSServer()
+	rs.Enabled, rs.Secret = true, "radius-secret-123"
+	if err := c.SetRADIUSServer(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.GetRADIUSServer(ctx); err != nil || !got.Enabled || got.Secret != "radius-secret-123" || got.AcctPort != 1813 || !got.TunneledReply {
+		t.Fatalf("GetRADIUSServer = %+v, %v", got, err)
+	}
+	s, err := c.CreateL2TPServer(ctx, spec)
+	if err != nil || s.ID == "" || s.Enabled || s.VPNType != unifi.VPNTypeL2TP || s.Purpose != unifi.PurposeRemoteUserVPN ||
+		s.DHCPStart != "192.168.3.2" || s.DHCPStop != "192.168.3.254" || s.L2TPInterface != "wan" || s.L2TPLocalWANIP != "any" ||
+		s.RADIUSProfileID != fakerouter.RADIUSProfileID || s.PreSharedKey != "0123456789abcdefXYZ" {
+		t.Fatalf("CreateL2TPServer = %+v, %v", s, err)
+	}
+	if dns := s.DNS(); len(dns) != 1 || dns[0] != "1.1.1.1" {
+		t.Fatalf("DNS = %v", dns)
+	}
+	if list, _ := c.ListVPNServers(ctx); len(list) != 1 || list[0].ID != s.ID {
+		t.Fatalf("ListVPNServers = %v", list)
+	}
+	// The VPN clients' network is a network, but not a LAN.
+	nets, _ := c.ListNetworks(ctx)
+	for _, n := range nets {
+		if n.ID == s.ID && n.IsLAN() {
+			t.Fatalf("VPN server counted as a LAN: %+v", n)
+		}
+		if n.Name == "Default" && !n.IsLAN() {
+			t.Fatalf("Default not a LAN: %+v", n)
+		}
+	}
+	if u, err := c.UpdateVPNServer(ctx, s.ID, map[string]any{"enabled": true}); err != nil || !u.Enabled {
+		t.Fatalf("enable: %+v %v", u, err)
+	}
+
+	users, err := c.CreateRADIUSUsers(ctx, []unifi.RADIUSUser{unifi.NewL2TPUser("steve", "hunter2hunter2"), unifi.NewL2TPUser("guest", "password123")})
+	if err != nil || len(users) != 2 || users[0].ID == "" || !users[0].IsVPNUser() || users[0].TunnelMediumType != unifi.TunnelMediumIPv4 {
+		t.Fatalf("CreateRADIUSUsers = %+v, %v", users, err)
+	}
+	if stored := r.RADIUSUsers(); stored[0]["tunnel_type"] != 3.0 || stored[0]["x_password"] != "hunter2hunter2" {
+		t.Fatalf("stored: %v", stored)
+	}
+	users[0].Password = "newpassword!"
+	if up, err := c.UpdateRADIUSUsers(ctx, users[:1]); err != nil || up[0].Password != "newpassword!" {
+		t.Fatalf("UpdateRADIUSUsers = %+v, %v", up, err)
+	}
+	if err := c.DeleteRADIUSUsers(ctx, []string{users[1].ID}); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := c.ListRADIUSUsers(ctx); err != nil || len(list) != 1 || list[0].Name != "steve" {
+		t.Fatalf("ListRADIUSUsers = %+v, %v", list, err)
+	}
+	if err := c.DeleteVPNServer(ctx, s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := c.ListVPNServers(ctx); len(list) != 0 {
+		t.Fatalf("not deleted: %v", list)
+	}
+}
+
+func TestVPNClientRange(t *testing.T) {
+	for _, tc := range []struct{ subnet, start, stop, err string }{
+		{"192.168.3.1/24", "192.168.3.2", "192.168.3.254", ""},
+		{"10.8.0.1/16", "10.8.0.2", "10.8.255.254", ""},
+		{"192.168.3.254/24", "192.168.3.1", "192.168.3.253", ""},
+		{"192.168.3.1/30", "192.168.3.2", "192.168.3.2", ""},
+		{"192.168.3.1/31", "", "", "too small"},
+		{"nope", "", "", "must be an address"},
+	} {
+		start, stop, err := unifi.VPNClientRange(tc.subnet)
+		if tc.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("VPNClientRange(%s) error %v, want %q", tc.subnet, err, tc.err)
+			}
+			continue
+		}
+		if err != nil || start != tc.start || stop != tc.stop {
+			t.Errorf("VPNClientRange(%s) = %s-%s %v, want %s-%s", tc.subnet, start, stop, err, tc.start, tc.stop)
+		}
+	}
+}
+
+func TestWANStatusOf(t *testing.T) {
+	r := fakerouter.New()
+	defer r.Close()
+	c := newClient(t, r, nil)
+	ctx := context.Background()
+	st, err := c.WANStatusOf(ctx, "wan")
+	if err != nil || !st.Up || st.IP != "203.0.113.7" || !st.Active || st.Interface != "wan" {
+		t.Fatalf("wan = %+v, %v", st, err)
+	}
+	r.AddWAN2()
+	st, err = c.WANStatusOf(ctx, "wan2")
+	if err != nil || st.Interface != "wan2" || st.Active {
+		t.Fatalf("wan2 = %+v, %v", st, err)
+	}
+	if _, err := c.WANStatusOf(ctx, "wan3"); err == nil {
+		t.Fatal("wan3 accepted")
+	}
+}

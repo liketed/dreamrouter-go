@@ -16,8 +16,9 @@ go get github.com/liketed/dreamrouter-go
 
 | Package | Contents |
 |---|---|
-| [`unifi`](unifi) | API client: login (with retries while the router's login limit is reached), static DNS records, clients (DHCP reservations, device DNS names, names and notes, blocking), connected and recently seen devices, port forwarding rules, backups and restores (with the automatic backup schedule), SSH settings, networks (VLANs) and Wi-Fi networks, internet connections (WAN) and port roles, static routes, dynamic DNS, the router's status (`GetStatus`: versions, internet, load, clients, firmware, speed test), current DHCP leases, networks and their DHCP settings. Optional shared cache for concurrent readers. |
-| [`check`](check) | Validation that mirrors the router's rules: DNS records of every type (per field or as a single error), MAC and IPv4 addresses, which network a reserved IP belongs to, network boot / TFTP values, port forwards (including the conflicts the router doesn't check), static routes and dynamic DNS entries. |
+| [`unifi`](unifi) | API client: login (with retries while the router's login limit is reached), static DNS records, clients (DHCP reservations, device DNS names, names and notes, blocking), connected and recently seen devices, port forwarding rules, backups and restores (with the automatic backup schedule), SSH settings, networks (VLANs) and Wi-Fi networks, internet connections (WAN) and port roles, static routes, dynamic DNS, L2TP VPN servers with their users (RADIUS) and the RADIUS server, the router's status (`GetStatus`: versions, internet, load, clients, firmware, speed test), current DHCP leases, networks and their DHCP settings. Optional shared cache for concurrent readers. |
+| [`check`](check) | Validation that mirrors the router's rules: DNS records of every type (per field or as a single error), MAC and IPv4 addresses, which network a reserved IP belongs to, network boot / TFTP values, port forwards (including the conflicts the router doesn't check), static routes, dynamic DNS entries, L2TP servers, VPN users and RADIUS secrets. |
+| [`appleprofile`](appleprofile) | Apple configuration profiles (.mobileconfig) that set up an L2TP VPN on macOS and iOS. |
 | [`fakerouter`](fakerouter) | An in-memory fake of the router's API for tests, with the router's error codes and login limit. |
 
 ## Example
@@ -97,6 +98,57 @@ err = c.DeleteDynamicDNS(ctx, d.ID)
 `cloudflare`, `noip`, `dynv6`, `custom`, …). A Cloudflare entry is
 `{Service: "cloudflare", HostName: "home.example.com", Login: "example.com", Password: apiToken}`;
 a custom one sets `Server`, e.g. `www.duckdns.org/update?domains=%h&token=%p&ip=%i`.
+
+### L2TP VPN server
+
+```go
+// Local VPN users need the router's own RADIUS server.
+rs, _ := c.GetRADIUSServer(ctx)
+if !rs.Enabled {
+	rs.Enabled, rs.Secret = true, randomSecret(32) // 1-48 printable characters
+	if err := c.SetRADIUSServer(ctx, rs); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// Use a connection that is up: a server on one without an address doesn't start.
+st, _ := c.WANStatusOf(ctx, "wan")
+fmt.Println(st.Up, st.IP, st.Active)
+
+networks, _ := c.ListNetworks(ctx)
+servers, _ := c.ListVPNServers(ctx)
+spec := unifi.L2TPServerSpec{
+	Name:         "Home VPN",
+	Enabled:      true,              // opens UDP 500 and 4500 (IKE) and ESP on the connection
+	Subnet:       "192.168.3.1/24",  // the router's address on the VPN clients' network
+	PreSharedKey: randomSecret(32),  // shared by every user
+	Interface:    "wan",
+}
+if err := check.L2TPServer(&spec, "", networks, servers); err != nil {
+	log.Fatal(err)
+}
+srv, err := c.CreateL2TPServer(ctx, spec)
+
+// Users (RADIUS users with the L2TP tunnel type).
+users, _ := c.ListRADIUSUsers(ctx)
+u := unifi.NewL2TPUser("anne", randomSecret(20))
+if err := check.RADIUSUser(&u, users); err != nil {
+	log.Fatal(err)
+}
+created, err := c.CreateRADIUSUsers(ctx, []unifi.RADIUSUser{u})
+
+// A profile that sets the VPN up on a Mac, iPhone or iPad.
+profile, err := appleprofile.L2TP{Name: "Home VPN", Server: "home.duckdns.org", Account: u.Name,
+	Password: u.Password, SharedSecret: srv.PreSharedKey, SendAllTraffic: true}.Profile()
+
+// Later: a new pre-shared key, a disabled server, a new password, removal.
+c.UpdateVPNServer(ctx, srv.ID, map[string]any{"x_ipsec_pre_shared_key": newKey})
+c.UpdateVPNServer(ctx, srv.ID, map[string]any{"enabled": false})
+created[0].Password = newPassword
+c.UpdateRADIUSUsers(ctx, created)
+c.DeleteRADIUSUsers(ctx, []string{created[0].ID})
+c.DeleteVPNServer(ctx, srv.ID)
+```
 
 ## Things to know about the router
 
@@ -186,6 +238,27 @@ These are behaviours of the router itself, found while building drctl and the pr
   Cloudflare `login` is the zone name and `x_password` an API token. The settings page
   refuses duplicates and empty logins or passwords; use `check.DynamicDNS` first.
   Lists include each entry's login and password in full, so treat them as secrets.
+- **VPN servers** are networks (`rest/networkconf`) with `purpose` `remote-user-vpn` and a
+  `vpn_type` (`l2tp-server`, `wireguard-server`, `openvpn-server`); `ListNetworks` returns
+  them too, so use `Network.IsLAN` for LANs (the VPN clients' subnet is not one). An L2TP
+  server has `l2tp_interface` (`wan`, `wan2`), `l2tp_local_wan_ip` (`any` follows a changing
+  address), `x_ipsec_pre_shared_key`, `radiusprofile_id`, `ip_subnet` and
+  `dhcpd_start`/`dhcpd_stop` for the clients; the router adds a firewall zone. Lists return the
+  pre-shared key.
+- **Enabled, an L2TP server** makes the router accept IKE (UDP 500, 4500) and ESP from the
+  internet, and L2TP (UDP 1701) only inside IPsec; it runs strongSwan and xl2tpd. On a
+  connection without an address it doesn't start (`journalctl` shows "AddressSelector is not
+  ready: pppN is not ready"): check `WANStatusOf`. The router doesn't answer pings on its
+  address in the VPN subnet; clients reach it on its LAN address.
+- **VPN users** are RADIUS users (`/v2/api/site/{site}/radius/users`, changed with POSTs to
+  `batch_add`, `batch_update` and `batch_delete`, the last with a list of IDs) with
+  `tunnel_type` 3 (L2TP) and `tunnel_medium_type` 1 (IPv4), which the router stores as strings.
+  Lists return passwords. Users aren't tied to a server: every L2TP user can sign in to it.
+- **The RADIUS server** (`radius` setting, written with `POST set/setting/radius`, which also
+  creates it on a router where it was never set) must be enabled before a VPN server can use
+  local users: otherwise `api.err.RadiusServerNotEnabled`. Enabled, freeradius listens on UDP
+  1812 and 1813 on every interface a few seconds later; the firewall drops them from the
+  internet. Local users use the RADIUS profile with `attr_no_delete` ("Default").
 - **Status** (`GetStatus`) combines `stat/health`, `stat/sysinfo` and the router's entry
   in `stat/device`. Some numbers come as strings (CPU `"13.9"`), others as numbers, and
   the access point and switch counts include the router's built-in Wi-Fi and switch.

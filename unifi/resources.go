@@ -177,6 +177,20 @@ func NTPFields(servers []string) map[string]any {
 	return f
 }
 
+// IsLAN reports whether n is a network devices join on the LAN side (the
+// Default network, VLANs, guest networks), not an internet connection or the
+// network a VPN server gives its clients.
+func (n Network) IsLAN() bool {
+	if n.Subnet == "" {
+		return false
+	}
+	switch n.Purpose {
+	case "", "corporate", "guest", "vlan-only":
+		return true
+	}
+	return false
+}
+
 // ListNetworks returns the configured networks.
 func (c *Client) ListNetworks(ctx context.Context) ([]Network, error) {
 	var env classicEnvelope

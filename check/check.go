@@ -221,7 +221,7 @@ func IPv4(s string) (netip.Addr, error) {
 func NetworkFor(networks []unifi.Network, ip netip.Addr, name string) (unifi.Network, error) {
 	var candidates []unifi.Network
 	for _, n := range networks {
-		if n.Subnet == "" {
+		if !n.IsLAN() {
 			continue
 		}
 		if name != "" && !strings.EqualFold(n.Name, name) && n.ID != name {
