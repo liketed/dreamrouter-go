@@ -174,3 +174,42 @@ func TestWireGuardUser(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenVPNServer(t *testing.T) {
+	nets := []unifi.Network{{ID: "lan", Name: "Default", Purpose: "corporate", Subnet: "192.168.1.1/24"}}
+	wg := unifi.VPNServer{ID: "wg", Name: "WG", VPNType: unifi.VPNTypeWireGuard, LocalPort: 51820, WireGuardInterface: "wan", Subnet: "192.168.4.1/24"}
+	s := unifi.OpenVPNServerSpec{Name: " OpenVPN ", Subnet: "192.168.5.1/24", Port: 1194}
+	if err := OpenVPNServer(&s, "", nets, []unifi.VPNServer{wg}); err != nil || s.Name != "OpenVPN" || s.Protocol != "UDP" || s.Interface != "wan" {
+		t.Fatalf("OpenVPNServer: %+v %v", s, err)
+	}
+	// UDP 443 is fine (the router's web UI is TCP).
+	udp443 := unifi.OpenVPNServerSpec{Name: "x", Subnet: "192.168.5.1/24", Port: 443}
+	if err := OpenVPNServer(&udp443, "", nets, nil); err != nil {
+		t.Fatalf("udp 443: %v", err)
+	}
+	// TCP on WireGuard's (UDP) port is fine.
+	tcp := unifi.OpenVPNServerSpec{Name: "x", Subnet: "192.168.5.1/24", Port: 51820, Protocol: "TCP"}
+	if err := OpenVPNServer(&tcp, "", nets, []unifi.VPNServer{wg}); err != nil || tcp.Protocol != "TCP" {
+		t.Fatalf("tcp on a udp port: %v", err)
+	}
+	ovpn := unifi.VPNServer{ID: "o", Name: "Old", VPNType: unifi.VPNTypeOpenVPN, LocalPort: 1194, Protocol: "UDP", OpenVPNInterface: "wan"}
+	for _, tc := range []struct {
+		s       unifi.OpenVPNServerSpec
+		servers []unifi.VPNServer
+		want    string
+	}{
+		{unifi.OpenVPNServerSpec{Subnet: "192.168.5.1/24", Port: 1194}, nil, "needs a name"},
+		{unifi.OpenVPNServerSpec{Name: "x", Subnet: "192.168.5.1/24", Port: 1194, Protocol: "sctp"}, nil, "must be UDP or TCP"},
+		{unifi.OpenVPNServerSpec{Name: "x", Subnet: "192.168.5.1/24", Port: 70000}, nil, "from 1 to 65535"},
+		{unifi.OpenVPNServerSpec{Name: "x", Subnet: "192.168.5.1/24", Port: 443, Protocol: "tcp"}, nil, "TCP port 443 is the router's own (the web UI)"},
+		{unifi.OpenVPNServerSpec{Name: "x", Subnet: "192.168.5.1/24", Port: 51820}, []unifi.VPNServer{wg}, `"WG" already uses UDP port 51820 on wan`},
+		{unifi.OpenVPNServerSpec{Name: "x", Subnet: "192.168.6.1/24", Port: 1195}, []unifi.VPNServer{ovpn}, "allows only one"},
+		{unifi.OpenVPNServerSpec{Name: "x", Subnet: "192.168.5.0/24", Port: 1194}, nil, "is a network address"},
+		{unifi.OpenVPNServerSpec{Name: "x", Subnet: "192.168.5.1/24", Port: 1194, Interface: "eth4"}, nil, "must be an internet connection"},
+	} {
+		sp := tc.s
+		if err := OpenVPNServer(&sp, "", nets, tc.servers); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("OpenVPNServer(%+v) = %v, want %q", tc.s, err, tc.want)
+		}
+	}
+}

@@ -1120,3 +1120,50 @@ func TestWireGuardServerAndUsers(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOpenVPNServer(t *testing.T) {
+	r := fakerouter.New()
+	defer r.Close()
+	c := newClient(t, r, nil)
+	ctx := context.Background()
+	port, err := c.SuggestOpenVPNPort(ctx)
+	if err != nil || port != 1194 {
+		t.Fatalf("SuggestOpenVPNPort = %d, %v", port, err)
+	}
+	spec := unifi.OpenVPNServerSpec{Name: "OpenVPN", Enabled: true, Subnet: "192.168.5.1/24", Port: 1194, Protocol: unifi.OpenVPNTCP}
+	// Like L2TP, its users are RADIUS users.
+	if _, err := c.CreateOpenVPNServer(ctx, spec); !unifi.HasCode(err, unifi.CodeRADIUSServerNotEnabled) {
+		t.Fatalf("without RADIUS: %v", err)
+	}
+	rs := unifi.DefaultRADIUSServer()
+	rs.Enabled, rs.Secret = true, "radius-secret-123"
+	if err := c.SetRADIUSServer(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	s, err := c.CreateOpenVPNServer(ctx, spec)
+	if err != nil || s.VPNType != unifi.VPNTypeOpenVPN || s.LocalPort != 1194 || s.Protocol != "TCP" || s.Interface() != "wan" ||
+		s.OpenVPNLocalWANIP != "any" || !s.CompressionDisabled || s.RADIUSProfileID != fakerouter.RADIUSProfileID {
+		t.Fatalf("CreateOpenVPNServer = %+v, %v", s, err)
+	}
+	// The first answer has no certificates yet; it waits for them.
+	defer func(w time.Duration) { unifi.OpenVPNConfigWait = w }(unifi.OpenVPNConfigWait)
+	unifi.OpenVPNConfigWait = 10 * time.Second
+	conf, err := c.OpenVPNClientConfig(ctx, s.ID)
+	if err == nil && !strings.Contains(conf, "BEGIN CERTIFICATE") {
+		t.Fatalf("returned before the certificates were there:\n%s", conf)
+	}
+	if err != nil || !strings.Contains(conf, "remote 203.0.113.7 1194") || !strings.Contains(conf, "proto tcp") || !strings.Contains(conf, "auth-user-pass") {
+		t.Fatalf("OpenVPNClientConfig = %q, %v", conf, err)
+	}
+	conf = unifi.ReplaceOpenVPNRemote(conf, "home.duckdns.org")
+	if !strings.Contains(conf, "remote home.duckdns.org 1194\n") || strings.Contains(conf, "203.0.113.7") {
+		t.Fatalf("ReplaceOpenVPNRemote:\n%s", conf)
+	}
+	full := unifi.OpenVPNFullTunnel(conf)
+	if !strings.Contains(full, "auth-user-pass\ncipher AES-256-CBC\nredirect-gateway def1\n<ca>") || unifi.OpenVPNFullTunnel(full) != full {
+		t.Fatalf("OpenVPNFullTunnel:\n%s", full)
+	}
+	if _, err := c.OpenVPNClientConfig(ctx, "nope"); err == nil {
+		t.Fatal("a configuration for no server")
+	}
+}
