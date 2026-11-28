@@ -107,3 +107,70 @@ func TestRADIUSSecret(t *testing.T) {
 		}
 	}
 }
+
+func TestWireGuardServer(t *testing.T) {
+	nets := []unifi.Network{{ID: "lan", Name: "Default", Purpose: "corporate", Subnet: "192.168.1.1/24"}}
+	servers := []unifi.VPNServer{{ID: "wg1", Name: "WG", VPNType: unifi.VPNTypeWireGuard, LocalPort: 51820, WireGuardInterface: "wan", Subnet: "192.168.4.1/24"}}
+	s := unifi.WireGuardServerSpec{Name: " Home ", Subnet: "192.168.5.1/24", Port: 51821, Interface: "WAN2"}
+	if err := WireGuardServer(&s, "", nets, servers); err != nil || s.Name != "Home" || s.Interface != "wan2" {
+		t.Fatalf("WireGuardServer: %+v %v", s, err)
+	}
+	for _, tc := range []struct {
+		s    unifi.WireGuardServerSpec
+		want string
+	}{
+		{unifi.WireGuardServerSpec{Subnet: "192.168.5.1/24", Port: 51821}, "needs a name"},
+		{unifi.WireGuardServerSpec{Name: strings.Repeat("x", 33), Subnet: "192.168.5.1/24", Port: 51821}, "1 to 32 characters"},
+		{unifi.WireGuardServerSpec{Name: "x", Subnet: "192.168.5.0/24", Port: 51821}, "is a network address"},
+		{unifi.WireGuardServerSpec{Name: "x", Subnet: "192.168.5.1/24", Port: 0}, "from 1 to 65535"},
+		{unifi.WireGuardServerSpec{Name: "x", Subnet: "192.168.5.1/24", Port: 51820}, `"WG" already uses port 51820 on wan`},
+		{unifi.WireGuardServerSpec{Name: "x", Subnet: "192.168.5.1/24", Port: 51821, PrivateKey: "nope"}, "32 bytes in base64"},
+		{unifi.WireGuardServerSpec{Name: "x", Subnet: "192.168.1.129/25", Port: 51821}, `overlaps network "Default"`},
+		{unifi.WireGuardServerSpec{Name: "x", Subnet: "192.168.5.1/24", Port: 51821, DNS: []string{"a", "b", "c"}}, "at most two"},
+	} {
+		sp := tc.s
+		if err := WireGuardServer(&sp, "", nets, servers); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("WireGuardServer(%+v) = %v, want %q", tc.s, err, tc.want)
+		}
+	}
+	// The same port on another connection is fine.
+	other := unifi.WireGuardServerSpec{Name: "y", Subnet: "192.168.6.1/24", Port: 51820, Interface: "wan2"}
+	if err := WireGuardServer(&other, "", nets, servers); err != nil {
+		t.Fatalf("same port, other connection: %v", err)
+	}
+}
+
+func TestWireGuardUser(t *testing.T) {
+	_, pubA, _ := unifi.NewWireGuardKeyPair()
+	_, pubB, _ := unifi.NewWireGuardKeyPair()
+	_, srvPub, _ := unifi.NewWireGuardKeyPair()
+	srv := unifi.VPNServer{ID: "wg", Name: "WG", Subnet: "192.168.4.1/24", WireGuardPublicKey: srvPub}
+	others := []unifi.WireGuardUser{{ID: "a", Name: "anne", InterfaceIP: "192.168.4.2", PublicKey: pubA}}
+	u := unifi.WireGuardUser{Name: " bob ", InterfaceIP: "192.168.4.3", PublicKey: pubB}
+	if err := WireGuardUser(&u, srv, others); err != nil || u.Name != "bob" {
+		t.Fatalf("WireGuardUser: %+v %v", u, err)
+	}
+	if ip, err := FreeWireGuardAddress(srv, others); err != nil || ip != "192.168.4.3" {
+		t.Fatalf("FreeWireGuardAddress = %s %v", ip, err)
+	}
+	for _, tc := range []struct {
+		u    unifi.WireGuardUser
+		want string
+	}{
+		{unifi.WireGuardUser{InterfaceIP: "192.168.4.3", PublicKey: pubB}, "needs a name"},
+		{unifi.WireGuardUser{Name: "x", InterfaceIP: "192.168.5.3", PublicKey: pubB}, "must be in the server's subnet 192.168.4.0/24"},
+		{unifi.WireGuardUser{Name: "x", InterfaceIP: "192.168.4.1", PublicKey: pubB}, "the router's own"},
+		{unifi.WireGuardUser{Name: "x", InterfaceIP: "192.168.4.255", PublicKey: pubB}, "broadcast"},
+		{unifi.WireGuardUser{Name: "x", InterfaceIP: "192.168.4.2", PublicKey: pubB}, `already the address of "anne"`},
+		{unifi.WireGuardUser{Name: "ANNE", InterfaceIP: "192.168.4.3", PublicKey: pubB}, `named "anne" already exists`},
+		{unifi.WireGuardUser{Name: "x", InterfaceIP: "192.168.4.3", PublicKey: pubA}, `already "anne"'s`},
+		{unifi.WireGuardUser{Name: "x", InterfaceIP: "192.168.4.3", PublicKey: "short"}, "public key: a WireGuard key"},
+		{unifi.WireGuardUser{Name: "x", InterfaceIP: "192.168.4.3", PublicKey: srvPub}, "is the server's"},
+		{unifi.WireGuardUser{Name: "x", InterfaceIP: "192.168.4.3", PublicKey: pubB, PresharedKey: "bad"}, "preshared key"},
+	} {
+		uu := tc.u
+		if err := WireGuardUser(&uu, srv, others); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("WireGuardUser(%+v) = %v, want %q", tc.u, err, tc.want)
+		}
+	}
+}

@@ -127,6 +127,7 @@ type Router struct {
 	ddns        []map[string]any
 	radiusUsers []map[string]any
 	radius      map[string]any // the radius setting; nil until set
+	wgUsers     []map[string]any
 }
 
 // Routes returns the stored static routes.
@@ -363,6 +364,144 @@ func (r *Router) radiusUsersHandler(w http.ResponseWriter, req *http.Request) {
 		}
 		r.radiusUsers = kept
 		reply([]any{})
+	default:
+		fail("api.err.InvalidRequest")
+	}
+}
+
+// WireGuardUsers returns the stored WireGuard users of every server.
+func (r *Router) WireGuardUsers() []map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]map[string]any, len(r.wgUsers))
+	for i, u := range r.wgUsers {
+		c := map[string]any{}
+		for k, v := range u {
+			c[k] = v
+		}
+		out[i] = c
+	}
+	return out
+}
+
+func (r *Router) staticObject(v map[string]any) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if !r.authorised(w, req) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+}
+
+// wireGuardUsers serves wireguard/{server}/users (GET), users/batch (POST
+// adds, PUT replaces) and users/batch_delete (POST, a list of IDs). It
+// refuses a server that isn't a WireGuard server, users without a name or
+// public key, and a duplicate address or public key on the server.
+func (r *Router) wireGuardUsers(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.authorised(w, req) {
+		return
+	}
+	parts := strings.Split(strings.TrimPrefix(req.URL.Path, "/proxy/network/v2/api/site/default/wireguard/"), "/")
+	reply := func(status int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	fail := func(code string) { reply(http.StatusBadRequest, map[string]any{"errorCode": 400, "message": code}) }
+	if len(parts) < 2 || parts[1] != "users" {
+		fail("api.err.InvalidRequest")
+		return
+	}
+	server := parts[0]
+	ok := false
+	for _, n := range r.networks {
+		if n["_id"] == server && n["vpn_type"] == "wireguard-server" {
+			ok = true
+		}
+	}
+	if !ok {
+		reply(http.StatusNotFound, map[string]any{"errorCode": 404, "message": "api.err.NotFound"})
+		return
+	}
+	action := ""
+	if len(parts) > 2 {
+		action = parts[2]
+	}
+	var mine []map[string]any
+	for _, u := range r.wgUsers {
+		if u["network_id"] == server {
+			mine = append(mine, u)
+		}
+	}
+	switch {
+	case req.Method == http.MethodGet && action == "":
+		if mine == nil {
+			mine = []map[string]any{}
+		}
+		reply(http.StatusOK, mine)
+	case action == "batch" && (req.Method == http.MethodPost || req.Method == http.MethodPut):
+		var users []map[string]any
+		if json.NewDecoder(req.Body).Decode(&users) != nil {
+			fail("api.err.InvalidPayload")
+			return
+		}
+		for _, u := range users {
+			id, _ := u["_id"].(string)
+			if u["name"] == "" || u["name"] == nil || u["public_key"] == "" || u["public_key"] == nil {
+				fail("api.err.InvalidPayload")
+				return
+			}
+			for _, o := range mine {
+				if o["_id"] != id && (o["interface_ip"] == u["interface_ip"] || o["public_key"] == u["public_key"]) {
+					fail("api.err.WireguardUserAlreadyExists")
+					return
+				}
+			}
+		}
+		for _, u := range users {
+			u["network_id"] = server
+			if req.Method == http.MethodPost {
+				u["_id"] = r.id()
+				r.wgUsers = append(r.wgUsers, u)
+				continue
+			}
+			found := false
+			for i, o := range r.wgUsers {
+				if o["_id"] == u["_id"] {
+					r.wgUsers[i], found = u, true
+				}
+			}
+			if !found {
+				fail("api.err.IdInvalid")
+				return
+			}
+		}
+		reply(http.StatusOK, users)
+	case action == "batch_delete" && req.Method == http.MethodPost:
+		var ids []string
+		if json.NewDecoder(req.Body).Decode(&ids) != nil {
+			fail("api.err.InvalidPayload")
+			return
+		}
+		kept := r.wgUsers[:0]
+		for _, u := range r.wgUsers {
+			drop := false
+			for _, id := range ids {
+				if u["_id"] == id {
+					drop = true
+				}
+			}
+			if !drop {
+				kept = append(kept, u)
+			}
+		}
+		r.wgUsers = kept
+		reply(http.StatusOK, []any{})
 	default:
 		fail("api.err.InvalidRequest")
 	}
@@ -1318,6 +1457,8 @@ func New() *Router {
 		{"_id": "radius-uid", "name": "UID", "attr_no_delete": false},
 	}, true))
 	mux.HandleFunc("/proxy/network/v2/api/site/default/radius/users", r.radiusUsersHandler)
+	mux.HandleFunc("/proxy/network/v2/api/site/default/network/port-suggest", r.staticObject(map[string]any{"available_ports": []int{51820, 51821, 51822}}))
+	mux.HandleFunc("/proxy/network/v2/api/site/default/wireguard/", r.wireGuardUsers)
 	mux.HandleFunc("/proxy/network/v2/api/site/default/radius/users/", r.radiusUsersHandler)
 	mux.HandleFunc("/proxy/network/api/s/default/rest/dynamicdns/", r.dynamicDNS)
 	mux.HandleFunc("/proxy/network/api/s/default/rest/routing", r.routing)
@@ -1660,7 +1801,7 @@ func (r *Router) networkCollection(w http.ResponseWriter, req *http.Request) {
 	// The router's own checks on a new network. Like the router, it accepts
 	// duplicate names and public subnets.
 	vpn := n["purpose"] == "remote-user-vpn"
-	if vpn && (r.radius == nil || r.radius["enabled"] != true) {
+	if vpn && n["vpn_type"] == "l2tp-server" && (r.radius == nil || r.radius["enabled"] != true) {
 		classicErr(w, http.StatusBadRequest, "api.err.RadiusServerNotEnabled")
 		return
 	}

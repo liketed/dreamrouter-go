@@ -16,9 +16,10 @@ go get github.com/liketed/dreamrouter-go
 
 | Package | Contents |
 |---|---|
-| [`unifi`](unifi) | API client: login (with retries while the router's login limit is reached), static DNS records, clients (DHCP reservations, device DNS names, names and notes, blocking), connected and recently seen devices, port forwarding rules, backups and restores (with the automatic backup schedule), SSH settings, networks (VLANs) and Wi-Fi networks, internet connections (WAN) and port roles, static routes, dynamic DNS, L2TP VPN servers with their users (RADIUS) and the RADIUS server, the router's status (`GetStatus`: versions, internet, load, clients, firmware, speed test), current DHCP leases, networks and their DHCP settings. Optional shared cache for concurrent readers. |
-| [`check`](check) | Validation that mirrors the router's rules: DNS records of every type (per field or as a single error), MAC and IPv4 addresses, which network a reserved IP belongs to, network boot / TFTP values, port forwards (including the conflicts the router doesn't check), static routes, dynamic DNS entries, L2TP servers, VPN users and RADIUS secrets. |
+| [`unifi`](unifi) | API client: login (with retries while the router's login limit is reached), static DNS records, clients (DHCP reservations, device DNS names, names and notes, blocking), connected and recently seen devices, port forwarding rules, backups and restores (with the automatic backup schedule), SSH settings, networks (VLANs) and Wi-Fi networks, internet connections (WAN) and port roles, static routes, dynamic DNS, WireGuard and L2TP VPN servers with their users, the RADIUS server, saved login sessions, the router's status (`GetStatus`: versions, internet, load, clients, firmware, speed test), current DHCP leases, networks and their DHCP settings. Optional shared cache for concurrent readers. |
+| [`check`](check) | Validation that mirrors the router's rules: DNS records of every type (per field or as a single error), MAC and IPv4 addresses, which network a reserved IP belongs to, network boot / TFTP values, port forwards (including the conflicts the router doesn't check), static routes, dynamic DNS entries, L2TP and WireGuard servers, VPN and WireGuard users and RADIUS secrets. |
 | [`appleprofile`](appleprofile) | Apple configuration profiles (.mobileconfig) that set up an L2TP VPN on macOS and iOS. |
+| [`wgconfig`](wgconfig) | WireGuard client configurations (.conf) for the WireGuard app on every platform. |
 | [`fakerouter`](fakerouter) | An in-memory fake of the router's API for tests, with the router's error codes and login limit. |
 
 ## Example
@@ -150,6 +151,38 @@ c.DeleteRADIUSUsers(ctx, []string{created[0].ID})
 c.DeleteVPNServer(ctx, srv.ID)
 ```
 
+### WireGuard VPN server
+
+```go
+port, _ := c.SuggestWireGuardPort(ctx) // usually 51820
+spec := unifi.WireGuardServerSpec{Name: "WireGuard VPN", Enabled: true, Subnet: "192.168.4.1/24", Port: port, Interface: "wan"}
+if err := check.WireGuardServer(&spec, "", networks, servers); err != nil {
+	log.Fatal(err)
+}
+srv, err := c.CreateWireGuardServer(ctx, spec) // makes the server's key pair
+
+// A device: its key pair is made here; the router gets only the public key.
+users, _ := c.ListWireGuardUsers(ctx, srv.ID)
+ip, _ := check.FreeWireGuardAddress(srv, users)
+private, public, _ := unifi.NewWireGuardKeyPair()
+psk, _ := unifi.NewWireGuardPresharedKey()
+u := unifi.WireGuardUser{Name: "anne-phone", InterfaceIP: ip, PublicKey: public, PresharedKey: psk}
+if err := check.WireGuardUser(&u, srv, users); err != nil {
+	log.Fatal(err)
+}
+created, err := c.CreateWireGuardUsers(ctx, srv.ID, []unifi.WireGuardUser{u})
+
+// Its configuration, to import into the WireGuard app. This is the only
+// chance: the router never has the private key.
+conf, _ := wgconfig.Client{PrivateKey: private, Address: ip, DNS: []string{"192.168.4.1"},
+	ServerPublicKey: srv.WireGuardPublicKey, PresharedKey: psk,
+	Endpoint: fmt.Sprintf("home.duckdns.org:%d", srv.LocalPort)}.Config()
+
+// Later: new keys (UpdateWireGuardUsers), removal, the server's port or connection.
+c.DeleteWireGuardUsers(ctx, srv.ID, []string{created[0].ID})
+c.UpdateVPNServer(ctx, srv.ID, map[string]any{"local_port": 51830, "wireguard_interface": "wan2"})
+```
+
 ## Things to know about the router
 
 These are behaviours of the router itself, found while building drctl and the provider:
@@ -259,6 +292,17 @@ These are behaviours of the router itself, found while building drctl and the pr
   `batch_add`, `batch_update` and `batch_delete`, the last with a list of IDs) with
   `tunnel_type` 3 (L2TP) and `tunnel_medium_type` 1 (IPv4), which the router stores as strings.
   Lists return passwords. Users aren't tied to a server: every L2TP user can sign in to it.
+- **WireGuard servers** are `remote-user-vpn` networks with `vpn_type` `wireguard-server`,
+  `local_port`, `x_wireguard_private_key` and `wireguard_public_key` (made by the client:
+  the settings page makes the key pair in the browser), `wireguard_interface`,
+  `wireguard_local_wan_ip` `any` and `vpn_binding_mode` `interface` (what the page uses for
+  `any` on PPPoE). They need no RADIUS server, and a router can have several. Enabled, the
+  router creates `wgsrvN` a few seconds later and listens on the connection's address.
+- **WireGuard users** (`/v2/api/site/{site}/wireguard/{server}/users`: `POST …/users/batch`
+  adds, `PUT …/users/batch` replaces, `POST …/users/batch_delete` takes IDs) have `name` (up
+  to 32 characters), `interface_ip`, `public_key`, `preshared_key` and `allowed_ips`. The
+  router stores no private key, so a client's configuration can only be written when its
+  keys are made; `network/port-suggest?service=wireguard&protocol=udp` suggests a port.
 - **The RADIUS server** (`radius` setting, written with `POST set/setting/radius`, which also
   creates it on a router where it was never set) must be enabled before a VPN server can use
   local users: otherwise `api.err.RadiusServerNotEnabled`. Enabled, freeradius listens on UDP
