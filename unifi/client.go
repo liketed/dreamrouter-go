@@ -42,6 +42,12 @@ type Config struct {
 	// "router login limit reached, retrying in 5s".
 	Logf func(ctx context.Context, msg string)
 
+	// Session, if set, is a saved session (from Client.Session) to use
+	// instead of logging in. If the router has ended it, the client logs in
+	// with Username and Password; without a Password, requests then fail
+	// with ErrSessionEnded.
+	Session *Session
+
 	// RetryIntervals overrides the waits between rate-limited login attempts
 	// (the last one repeats); for tests.
 	RetryIntervals []time.Duration
@@ -137,7 +143,7 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Host == "" {
 		return nil, errors.New("host is required")
 	}
-	if cfg.Username == "" || cfg.Password == "" {
+	if cfg.Username == "" || (cfg.Password == "" && cfg.Session == nil) {
 		return nil, errors.New("username and password are required")
 	}
 	if cfg.Site == "" {
@@ -153,7 +159,7 @@ func New(cfg Config) (*Client, error) {
 	if len(cfg.RetryIntervals) > 0 {
 		intervals = cfg.RetryIntervals
 	}
-	return &Client{
+	c := &Client{
 		cfg:     cfg,
 		base:    base,
 		network: base + "/proxy/network",
@@ -165,7 +171,11 @@ func New(cfg Config) (*Client, error) {
 			},
 		},
 		retryIntervals: intervals,
-	}, nil
+	}
+	if cfg.Session != nil {
+		c.useSession(*cfg.Session)
+	}
+	return c, nil
 }
 
 // LoginWaited returns how long the client has waited in total because the
@@ -233,6 +243,9 @@ func decodeClassic(method, path string, env classicEnvelope, out any) error {
 func (c *Client) loginLocked(ctx context.Context) error {
 	if c.loggedIn {
 		return nil
+	}
+	if c.cfg.Password == "" {
+		return ErrSessionEnded
 	}
 	body := map[string]any{"username": c.cfg.Username, "password": c.cfg.Password, "rememberMe": false}
 	start := time.Now()
