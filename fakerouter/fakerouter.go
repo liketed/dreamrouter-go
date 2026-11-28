@@ -125,6 +125,8 @@ type Router struct {
 	noTraffic   map[string]bool // network groups that are up but carry no traffic
 	routes      []map[string]any
 	ddns        []map[string]any
+	radiusUsers []map[string]any
+	radius      map[string]any // the radius setting; nil until set
 }
 
 // Routes returns the stored static routes.
@@ -234,6 +236,135 @@ func (r *Router) routing(w http.ResponseWriter, req *http.Request) {
 		classicOK(w, []any{})
 	default:
 		classicErr(w, http.StatusBadRequest, "api.err.InvalidRequest")
+	}
+}
+
+// Networks returns the stored networks (rest/networkconf), including
+// internet connections and VPN servers, as raw JSON objects.
+func (r *Router) Networks() []map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]map[string]any, len(r.networks))
+	for i, n := range r.networks {
+		c := map[string]any{}
+		for k, v := range n {
+			c[k] = v
+		}
+		out[i] = c
+	}
+	return out
+}
+
+// RADIUSProfileID is the ID of the fake's built-in RADIUS profile.
+const RADIUSProfileID = "radius-default"
+
+// RADIUSUsers returns the stored RADIUS users.
+func (r *Router) RADIUSUsers() []map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]map[string]any, len(r.radiusUsers))
+	for i, u := range r.radiusUsers {
+		c := map[string]any{}
+		for k, v := range u {
+			c[k] = v
+		}
+		out[i] = c
+	}
+	return out
+}
+
+// radiusUsersHandler serves the v2 radius/users API: GET lists (a bare
+// array), POST batch_add, batch_update and batch_delete (a list of IDs).
+// The real router's own checks aren't known beyond needing a name; the fake
+// also refuses duplicate names.
+func (r *Router) radiusUsersHandler(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.authorised(w, req) {
+		return
+	}
+	action := strings.TrimPrefix(strings.TrimPrefix(req.URL.Path, "/proxy/network/v2/api/site/default/radius/users"), "/")
+	reply := func(v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	fail := func(code string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"errorCode": 400, "message": code})
+	}
+	if req.Method == http.MethodGet && action == "" {
+		reply(append([]map[string]any{}, r.radiusUsers...))
+		return
+	}
+	if req.Method != http.MethodPost {
+		fail("api.err.InvalidRequest")
+		return
+	}
+	nameTaken := func(name, except string) bool {
+		for _, u := range r.radiusUsers {
+			if u["_id"] != except && strings.EqualFold(fmt.Sprint(u["name"]), name) {
+				return true
+			}
+		}
+		return false
+	}
+	switch action {
+	case "batch_add", "batch_update":
+		var users []map[string]any
+		if json.NewDecoder(req.Body).Decode(&users) != nil {
+			fail("api.err.InvalidPayload")
+			return
+		}
+		for _, u := range users {
+			name, _ := u["name"].(string)
+			id, _ := u["_id"].(string)
+			if name == "" || nameTaken(name, id) {
+				fail("api.err.InvalidPayload")
+				return
+			}
+		}
+		for _, u := range users {
+			if action == "batch_add" {
+				u["_id"] = r.id()
+				r.radiusUsers = append(r.radiusUsers, u)
+				continue
+			}
+			found := false
+			for i, o := range r.radiusUsers {
+				if o["_id"] == u["_id"] {
+					r.radiusUsers[i] = u
+					found = true
+				}
+			}
+			if !found {
+				fail("api.err.IdInvalid")
+				return
+			}
+		}
+		reply(users)
+	case "batch_delete":
+		var ids []string
+		if json.NewDecoder(req.Body).Decode(&ids) != nil {
+			fail("api.err.InvalidPayload")
+			return
+		}
+		kept := r.radiusUsers[:0]
+		for _, u := range r.radiusUsers {
+			drop := false
+			for _, id := range ids {
+				if u["_id"] == id {
+					drop = true
+				}
+			}
+			if !drop {
+				kept = append(kept, u)
+			}
+		}
+		r.radiusUsers = kept
+		reply([]any{})
+	default:
+		fail("api.err.InvalidRequest")
 	}
 }
 
@@ -752,7 +883,51 @@ func (r *Router) settings(w http.ResponseWriter, req *http.Request) {
 		classicOK(w, []map[string]any{target})
 		return
 	}
-	classicOK(w, []map[string]any{r.schedule, r.mgmt, {"_id": "set-ntp", "key": "ntp", "setting_preference": "auto"}})
+	list := []map[string]any{r.schedule, r.mgmt, {"_id": "set-ntp", "key": "ntp", "setting_preference": "auto"}}
+	if r.radius != nil {
+		list = append(list, r.radius)
+	}
+	classicOK(w, list)
+}
+
+// RADIUSSetting returns the radius setting, or nil if it was never set.
+func (r *Router) RADIUSSetting() map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.radius == nil {
+		return nil
+	}
+	c := map[string]any{}
+	for k, v := range r.radius {
+		c[k] = v
+	}
+	return c
+}
+
+// setRADIUS serves POST set/setting/radius, which creates the setting if
+// the router has none.
+func (r *Router) setRADIUS(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.authorised(w, req) {
+		return
+	}
+	var body map[string]any
+	if req.Method != http.MethodPost || json.NewDecoder(req.Body).Decode(&body) != nil {
+		classicErr(w, http.StatusBadRequest, "api.err.InvalidPayload")
+		return
+	}
+	if secret, _ := body["x_secret"].(string); body["enabled"] == true && (secret == "" || len(secret) > 48) {
+		classicErr(w, http.StatusBadRequest, "api.err.RadiusSecretTooLong")
+		return
+	}
+	if r.radius == nil {
+		r.radius = map[string]any{"_id": "set-radius", "key": "radius"}
+	}
+	for k, v := range body {
+		r.radius[k] = v
+	}
+	classicOK(w, []map[string]any{r.radius})
 }
 
 // PortForwards returns the stored port forwarding rules, as raw JSON objects.
@@ -1120,6 +1295,7 @@ func New() *Router {
 	mux.HandleFunc("/proxy/network/dl/autobackup/", r.downloadBackup)
 	mux.HandleFunc("/proxy/network/upload/backup", r.uploadBackup)
 	mux.HandleFunc("/proxy/network/api/s/default/rest/setting", r.settings)
+	mux.HandleFunc("/proxy/network/api/s/default/set/setting/radius", r.setRADIUS)
 	mux.HandleFunc("/proxy/network/api/s/default/rest/setting/", r.settings)
 	r.routerSSH = true
 	r.mgmt = map[string]any{"_id": "set-mgmt", "key": "mgmt", "x_ssh_enabled": true, "x_ssh_username": "fakeadmin",
@@ -1136,6 +1312,12 @@ func New() *Router {
 	r.schedule = map[string]any{"_id": "set-super-mgmt", "key": "super_mgmt", "autobackup_enabled": true,
 		"autobackup_cron_expr": "30 0 1 * *", "autobackup_timezone": "Europe/Dublin", "autobackup_days": 0}
 	mux.HandleFunc("/proxy/network/api/s/default/rest/dynamicdns", r.dynamicDNS)
+	mux.HandleFunc("/proxy/network/api/s/default/rest/radiusprofile", r.staticJSON([]map[string]any{
+		{"_id": RADIUSProfileID, "name": "Default", "attr_no_delete": true, "attr_hidden_id": "Default"},
+		{"_id": "radius-uid", "name": "UID", "attr_no_delete": false},
+	}, true))
+	mux.HandleFunc("/proxy/network/v2/api/site/default/radius/users", r.radiusUsersHandler)
+	mux.HandleFunc("/proxy/network/v2/api/site/default/radius/users/", r.radiusUsersHandler)
 	mux.HandleFunc("/proxy/network/api/s/default/rest/dynamicdns/", r.dynamicDNS)
 	mux.HandleFunc("/proxy/network/api/s/default/rest/routing", r.routing)
 	mux.HandleFunc("/proxy/network/api/s/default/rest/routing/", r.routing)
@@ -1453,8 +1635,13 @@ func (r *Router) networkCollection(w http.ResponseWriter, req *http.Request) {
 	}
 	// The router's own checks on a new network. Like the router, it accepts
 	// duplicate names and public subnets.
+	vpn := n["purpose"] == "remote-user-vpn"
+	if vpn && (r.radius == nil || r.radius["enabled"] != true) {
+		classicErr(w, http.StatusBadRequest, "api.err.RadiusServerNotEnabled")
+		return
+	}
 	vlan, _ := n["vlan"].(float64)
-	if vlan < 2 || vlan > 4094 {
+	if !vpn && (vlan < 2 || vlan > 4094) {
 		classicErr(w, http.StatusBadRequest, "api.err.InvalidPayload")
 		return
 	}
@@ -1464,7 +1651,7 @@ func (r *Router) networkCollection(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	for _, o := range r.networks {
-		if ov, _ := o["vlan"].(float64); ov == vlan && o["vlan_enabled"] == true {
+		if ov, _ := o["vlan"].(float64); !vpn && ov == vlan && o["vlan_enabled"] == true {
 			classicErr(w, http.StatusBadRequest, "api.err.VlanUsed")
 			return
 		}
