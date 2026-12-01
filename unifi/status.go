@@ -38,7 +38,7 @@ type Status struct {
 	SpeedTest SpeedTest
 
 	// WANs is the live state of every internet connection's port (Internet
-	// covers only the first).
+	// covers only the one in use).
 	WANs []WANLink
 
 	// Subsystems is each part's health: "wan", "www" (internet), "lan",
@@ -46,9 +46,12 @@ type Status struct {
 	Subsystems map[string]string
 }
 
-// InternetStatus describes the WAN connection (the first WAN only).
+// InternetStatus describes the internet connection in use: the one the
+// router's traffic goes out through (with failover, not necessarily the
+// first).
 type InternetStatus struct {
 	Status         string // "ok" if the internet is reachable ("www" health)
+	NetworkGroup   string // the connection in use: "WAN" (Internet 1), "WAN2", ...
 	Up             bool   // WAN link up
 	IP             string // public (WAN) IP address
 	ISP            string
@@ -145,11 +148,40 @@ type rawSysinfo struct {
 }
 
 type rawPort struct {
-	Name    string  `json:"name"`
-	IP      string  `json:"ip"`
-	Up      bool    `json:"up"`
-	Speed   int     `json:"speed"`
-	Latency flexNum `json:"latency"`
+	Name         string  `json:"name"`
+	IP           string  `json:"ip"`
+	Up           bool    `json:"up"`
+	Speed        int     `json:"speed"`
+	Latency      flexNum `json:"latency"`
+	PortIdx      int     `json:"port_idx"`
+	Availability flexNum `json:"availability"`
+}
+
+// rawUplink is the connection traffic goes out through. On a Dream Router 7
+// with Internet 2 in use: {"name": "ppp1", "comment": "WAN2",
+// "physical_ports": [3]}, where 3 is wan2's port_idx.
+type rawUplink struct {
+	rawPort
+	Comment       string `json:"comment"`
+	PhysicalPorts []int  `json:"physical_ports"`
+}
+
+// activeWAN returns the network group and port of the connection in use:
+// by the uplink's comment, else by its physical port, else the first WAN
+// (older firmware reported neither).
+func (d rawDevice) activeWAN() (string, rawPort) {
+	ports := map[string]rawPort{"WAN": d.WAN1, "WAN2": d.WAN2}
+	if p, ok := ports[d.Uplink.Comment]; ok && p.Name != "" {
+		return d.Uplink.Comment, p
+	}
+	for group, p := range ports {
+		for _, idx := range d.Uplink.PhysicalPorts {
+			if p.Name != "" && p.PortIdx != 0 && p.PortIdx == idx {
+				return group, p
+			}
+		}
+	}
+	return "WAN", d.WAN1
 }
 
 type rawDevice struct {
@@ -178,9 +210,9 @@ type rawDevice struct {
 		Type  string  `json:"type"`
 		Value flexNum `json:"value"`
 	} `json:"temperatures"`
-	Uplink    rawPort `json:"uplink"`
-	WAN1      rawPort `json:"wan1"`
-	WAN2      rawPort `json:"wan2"`
+	Uplink    rawUplink `json:"uplink"`
+	WAN1      rawPort   `json:"wan1"`
+	WAN2      rawPort   `json:"wan2"`
 	SpeedTest struct {
 		RunDate      flexNum `json:"rundate"`
 		XputDownload flexNum `json:"xput_download"`
@@ -226,6 +258,7 @@ func (c *Client) GetStatus(ctx context.Context) (Status, error) {
 	}
 
 	s := Status{Subsystems: map[string]string{}}
+	var uptimeStats map[string]rawUpMon
 	if len(sysinfo) > 0 {
 		si := sysinfo[0]
 		s.Name, s.NetworkVersion, s.OSVersion, s.Timezone = si.Name, si.Version, si.DisplayVersion, si.Timezone
@@ -238,9 +271,7 @@ func (c *Client) GetStatus(ctx context.Context) (Status, error) {
 		case "wan":
 			s.Internet.IP, s.Internet.ISP, s.Internet.ASN = h.WANIP, h.ISPName, h.ASN
 			s.Clients = h.NumSta
-			if m, ok := h.UptimeStats["WAN"]; ok {
-				s.Internet.Availability = float64(m.Availability)
-			}
+			uptimeStats = h.UptimeStats // per connection: "WAN", "WAN2"
 		case "www":
 			s.Internet.Status = h.Status
 			s.Internet.LatencyMs, s.Internet.Drops = int(h.Latency), h.Drops
@@ -282,7 +313,14 @@ func (c *Client) GetStatus(ctx context.Context) (Status, error) {
 				s.System.CPUTempC = float64(t.Value)
 			}
 		}
-		s.Internet.Up, s.Internet.Interface, s.Internet.LinkMbps = d.WAN1.Up, d.WAN1.Name, d.WAN1.Speed
+		group, active := d.activeWAN()
+		s.Internet.NetworkGroup = group
+		s.Internet.Up, s.Internet.Interface, s.Internet.LinkMbps = active.Up, active.Name, active.Speed
+		if m, ok := uptimeStats[group]; ok {
+			s.Internet.Availability = float64(m.Availability)
+		} else {
+			s.Internet.Availability = float64(active.Availability)
+		}
 		for group, l := range map[string]rawPort{"WAN": d.WAN1, "WAN2": d.WAN2} {
 			if l.Name != "" {
 				s.WANs = append(s.WANs, WANLink{NetworkGroup: group, Interface: l.Name, Up: l.Up, IP: l.IP})
@@ -290,7 +328,7 @@ func (c *Client) GetStatus(ctx context.Context) (Status, error) {
 		}
 		sort.Slice(s.WANs, func(i, j int) bool { return s.WANs[i].NetworkGroup < s.WANs[j].NetworkGroup })
 		if s.Internet.IP == "" {
-			s.Internet.IP = d.WAN1.IP
+			s.Internet.IP = active.IP
 		}
 		if s.Internet.LatencyMs == 0 {
 			s.Internet.LatencyMs = int(d.Uplink.Latency)
@@ -302,6 +340,11 @@ func (c *Client) GetStatus(ctx context.Context) (Status, error) {
 				UploadMbps: float64(st.XputUpload), PingMs: float64(st.Latency),
 				Server: strings.Trim(st.Server.Provider+", "+st.Server.City, ", "),
 			}
+		}
+	}
+	if s.Internet.NetworkGroup == "" { // no router entry: the first connection's figure
+		if m, ok := uptimeStats["WAN"]; ok {
+			s.Internet.Availability = float64(m.Availability)
 		}
 	}
 	return s, nil
