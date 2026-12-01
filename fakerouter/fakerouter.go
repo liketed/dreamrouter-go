@@ -129,6 +129,9 @@ type Router struct {
 	radius      map[string]any // the radius setting; nil until set
 	wgUsers     []map[string]any
 	ovpnFetches map[string]int
+	certs       []fakeCert
+	activeCert  string
+	customRole  bool // the account's role may not manage certificates
 }
 
 // Routes returns the stored static routes.
@@ -1456,6 +1459,8 @@ func New() *Router {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/auth/login", r.login)
 	mux.HandleFunc("/api/auth/logout", r.logout)
+	mux.HandleFunc("/api/userCertificates", r.userCertificates)
+	mux.HandleFunc("/api/userCertificates/", r.userCertificates)
 	mux.HandleFunc("/proxy/network/v2/api/site/default/static-dns", r.dnsCollection)
 	mux.HandleFunc("/proxy/network/v2/api/site/default/static-dns/", r.dnsItem)
 	mux.HandleFunc("/proxy/network/v2/api/site/default/active-leases", r.activeLeases)
