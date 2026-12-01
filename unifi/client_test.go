@@ -467,6 +467,9 @@ func TestGetStatus(t *testing.T) {
 		t.Fatalf("GetStatus = %+v", s)
 	}
 	in := s.Internet
+	if in.NetworkGroup != "WAN" {
+		t.Fatalf("NetworkGroup = %q", in.NetworkGroup)
+	}
 	if in.Status != "ok" || !in.Up || in.IP != "203.0.113.7" || in.ISP != "Example ISP" || in.ASN != 64500 || in.Interface != "eth3" ||
 		in.LinkMbps != 2500 || in.LatencyMs != 15 || in.Availability != 99.5 || in.Drops != 2 || !in.PPPoE ||
 		in.InternetUptime != 196631*time.Second {
@@ -1202,5 +1205,34 @@ func TestCACert(t *testing.T) {
 	// Not PEM.
 	if _, err := unifi.New(unifi.Config{Host: r.Host(), Username: "a", Password: "b", CACertPEM: []byte("nonsense")}); err == nil || !strings.Contains(err.Error(), "not PEM") {
 		t.Fatalf("not PEM: %v", err)
+	}
+}
+
+// With Internet 1 down, traffic goes out through Internet 2: Internet
+// describes that connection, not the first (as on a router whose first
+// line was cancelled).
+func TestGetStatusSecondWANInUse(t *testing.T) {
+	r := fakerouter.New()
+	defer r.Close()
+	r.AddWAN2()
+	r.SetPortLink("eth4", true)
+	r.SetPortLink("eth3", false)
+	c := newClient(t, r, nil)
+	s, err := c.GetStatus(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := s.Internet
+	if in.NetworkGroup != "WAN2" || in.Interface != "eth4" || !in.Up {
+		t.Fatalf("Internet = %+v", in)
+	}
+	var wan1 *unifi.WANLink
+	for i := range s.WANs {
+		if s.WANs[i].NetworkGroup == "WAN" {
+			wan1 = &s.WANs[i]
+		}
+	}
+	if wan1 == nil || wan1.Up || wan1.Interface != "eth3" {
+		t.Fatalf("WANs = %+v", s.WANs)
 	}
 }

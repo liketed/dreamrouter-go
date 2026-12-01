@@ -730,6 +730,11 @@ func (r *Router) devicesLocked() []map[string]any {
 			for group, key := range map[string]string{"WAN": "wan1", "WAN2": "wan2"} {
 				iface, up := r.wanUpLocked(group)
 				link := map[string]any{"name": iface, "ifname": iface, "up": up, "speed": 2500}
+				for _, p := range fakePorts {
+					if p.iface == iface {
+						link["port_idx"] = p.idx
+					}
+				}
 				if up {
 					link["ip"] = map[string]string{"WAN": "203.0.113.7", "WAN2": "198.51.100.9"}[group]
 				}
@@ -765,8 +770,9 @@ func (r *Router) devicesLocked() []map[string]any {
 			}
 			if best != "" {
 				src := c[map[string]string{"WAN": "wan1", "WAN2": "wan2"}[best]].(map[string]any)
+				// As the router: the uplink names its group and port.
 				c["uplink"] = map[string]any{"name": map[string]string{"WAN": "ppp0", "WAN2": "ppp1"}[best], "ip": src["ip"], "up": true,
-					"speed": 10000, "latency": 15}
+					"speed": 10000, "latency": 15, "comment": best, "physical_ports": []any{src["port_idx"]}}
 			} else {
 				c["uplink"] = map[string]any{"name": "", "up": false}
 			}
