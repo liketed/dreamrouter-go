@@ -1194,6 +1194,11 @@ func TestCACert(t *testing.T) {
 	if _, err := c.ListDynamicDNS(ctx); err == nil || !strings.Contains(err.Error(), "a name or address the router's certificate covers") {
 		t.Fatalf("wrong name: %v", err)
 	}
+	// A certificate Go can't read is reported as such, not as "not PEM".
+	bad := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("garbage")})
+	if _, err := unifi.New(unifi.Config{Host: r.Host(), Username: "a", Password: "b", CACertPEM: bad}); err == nil || !strings.Contains(err.Error(), "reading the CA certificate: x509:") {
+		t.Fatalf("unreadable: %v", err)
+	}
 	// Not PEM.
 	if _, err := unifi.New(unifi.Config{Host: r.Host(), Username: "a", Password: "b", CACertPEM: []byte("nonsense")}); err == nil || !strings.Contains(err.Error(), "not PEM") {
 		t.Fatalf("not PEM: %v", err)

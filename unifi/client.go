@@ -13,6 +13,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -160,9 +161,9 @@ func New(cfg Config) (*Client, error) {
 	}
 	tlsConfig := &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify} //nolint:gosec // the router's own certificate is self-signed
 	if len(cfg.CACertPEM) > 0 {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(cfg.CACertPEM) {
-			return nil, errors.New("the CA certificate is not PEM (it should start with -----BEGIN CERTIFICATE-----)")
+		pool, err := caPool(cfg.CACertPEM)
+		if err != nil {
+			return nil, err
 		}
 		tlsConfig = &tls.Config{RootCAs: pool}
 	}
@@ -357,6 +358,33 @@ func (c *Client) send(ctx context.Context, method, url string, body, out any) er
 		}
 	}
 	return nil
+}
+
+// caPool reads the CA certificates in PEM, saying why one can't be used
+// (x509.CertPool.AppendCertsFromPEM only reports that none could).
+func caPool(data []byte) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	n := 0
+	for {
+		var block *pem.Block
+		block, data = pem.Decode(data)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("reading the CA certificate: %w", err)
+		}
+		pool.AddCert(cert)
+		n++
+	}
+	if n == 0 {
+		return nil, errors.New("the CA certificate is not PEM (it should start with -----BEGIN CERTIFICATE-----)")
+	}
+	return pool, nil
 }
 
 // explainTLS adds what to do when the router's certificate isn't trusted.
