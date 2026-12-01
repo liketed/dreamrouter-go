@@ -3,6 +3,7 @@ package unifi_test
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"strings"
 	"sync"
@@ -1165,5 +1166,36 @@ func TestOpenVPNServer(t *testing.T) {
 	}
 	if _, err := c.OpenVPNClientConfig(ctx, "nope"); err == nil {
 		t.Fatal("a configuration for no server")
+	}
+}
+
+func TestCACert(t *testing.T) {
+	r := fakerouter.New()
+	defer r.Close()
+	ctx := context.Background()
+	routerCA := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: r.Certificate().Raw})
+	otherCA, _ := fakerouter.NewCertificate(time.Now().AddDate(1, 0, 0), "ca.home.internal")
+
+	// The router's CA: verified, even with InsecureSkipVerify false.
+	c := newClient(t, r, func(cfg *unifi.Config) { cfg.InsecureSkipVerify, cfg.CACertPEM = false, routerCA })
+	if _, err := c.ListDynamicDNS(ctx); err != nil {
+		t.Fatalf("with the router's CA: %v", err)
+	}
+	// Another CA: refused, even with InsecureSkipVerify (the CA wins).
+	c = newClient(t, r, func(cfg *unifi.Config) { cfg.InsecureSkipVerify, cfg.CACertPEM = true, []byte(otherCA) })
+	if _, err := c.ListDynamicDNS(ctx); err == nil || !strings.Contains(err.Error(), "isn't signed by the given CA certificate") {
+		t.Fatalf("with another CA: %v", err)
+	}
+	// A name the certificate doesn't cover (it covers 127.0.0.1 and example.com).
+	c = newClient(t, r, func(cfg *unifi.Config) {
+		cfg.Host = strings.Replace(r.Host(), "127.0.0.1", "localhost", 1)
+		cfg.CACertPEM = routerCA
+	})
+	if _, err := c.ListDynamicDNS(ctx); err == nil || !strings.Contains(err.Error(), "a name or address the router's certificate covers") {
+		t.Fatalf("wrong name: %v", err)
+	}
+	// Not PEM.
+	if _, err := unifi.New(unifi.Config{Host: r.Host(), Username: "a", Password: "b", CACertPEM: []byte("nonsense")}); err == nil || !strings.Contains(err.Error(), "not PEM") {
+		t.Fatalf("not PEM: %v", err)
 	}
 }

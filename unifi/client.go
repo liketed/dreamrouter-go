@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,14 @@ type Config struct {
 	Site               string // defaults to "default"
 	Username, Password string // a local UniFi OS account
 	InsecureSkipVerify bool   // the router's certificate is self-signed out of the box
+
+	// CACertPEM, if set, is the certificate authority (one or more PEM
+	// certificates) the router's certificate must be signed by: the client
+	// verifies the router against it alone, not the system's trusted CAs,
+	// and InsecureSkipVerify is ignored. For a router given a certificate
+	// from your own CA (see UploadCertificate) on a machine that doesn't
+	// trust that CA.
+	CACertPEM []byte
 
 	// LoginRetryTimeout is how long to keep retrying a login refused with
 	// HTTP 429 because the router's login limit was reached. 0 fails at once.
@@ -149,6 +158,14 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Site == "" {
 		cfg.Site = "default"
 	}
+	tlsConfig := &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify} //nolint:gosec // the router's own certificate is self-signed
+	if len(cfg.CACertPEM) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(cfg.CACertPEM) {
+			return nil, errors.New("the CA certificate is not PEM (it should start with -----BEGIN CERTIFICATE-----)")
+		}
+		tlsConfig = &tls.Config{RootCAs: pool}
+	}
 	jar, _ := cookiejar.New(nil)
 	base := cfg.Host
 	if !strings.Contains(base, "://") {
@@ -164,11 +181,9 @@ func New(cfg Config) (*Client, error) {
 		base:    base,
 		network: base + "/proxy/network",
 		http: &http.Client{
-			Jar:     jar,
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify}, //nolint:gosec
-			},
+			Jar:       jar,
+			Timeout:   30 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: tlsConfig},
 		},
 		retryIntervals: intervals,
 	}
@@ -316,7 +331,7 @@ func (c *Client) send(ctx context.Context, method, url string, body, out any) er
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return explainTLS(err, c.cfg)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
@@ -342,6 +357,23 @@ func (c *Client) send(ctx context.Context, method, url string, body, out any) er
 		}
 	}
 	return nil
+}
+
+// explainTLS adds what to do when the router's certificate isn't trusted.
+func explainTLS(err error, cfg Config) error {
+	var unknown x509.UnknownAuthorityError
+	var host x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var verify *tls.CertificateVerificationError
+	switch {
+	case errors.As(err, &host):
+		return fmt.Errorf("%w (connect by a name or address the router's certificate covers)", err)
+	case errors.As(err, &unknown) && len(cfg.CACertPEM) > 0:
+		return fmt.Errorf("%w (the router's certificate isn't signed by the given CA certificate)", err)
+	case errors.As(err, &unknown) || errors.As(err, &invalid) || errors.As(err, &verify):
+		return fmt.Errorf("%w (give the CA that signed the router's certificate, or skip verification for its own self-signed one)", err)
+	}
+	return err
 }
 
 // parseError understands both error formats:
