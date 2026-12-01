@@ -183,6 +183,29 @@ c.DeleteWireGuardUsers(ctx, srv.ID, []string{created[0].ID})
 c.UpdateVPNServer(ctx, srv.ID, map[string]any{"local_port": 51830, "wireguard_interface": "wan2"})
 ```
 
+### The router's HTTPS certificate
+
+Replace the router's self-signed `unifi.local` certificate with one from your own CA, for
+its web interface and API:
+
+```go
+crt, _ := os.ReadFile("gw.home.internal.crt") // may be followed by intermediates
+key, _ := os.ReadFile("gw.home.internal.key") // RSA or EC, no passphrase
+
+// Stops on what the router would refuse; warns about what browsers would
+// (over 825 days for Apple devices, no serverAuth usage, address not covered).
+warnings, err := check.Certificate(string(crt), string(key), "192.168.1.1")
+if err != nil {
+	log.Fatal(err)
+}
+cert, err := c.UploadCertificate(ctx, "gw.home.internal", string(crt), string(key))
+err = c.SetCertificateActive(ctx, cert.ID, true) // the web server reloads; nothing restarts
+
+list, _ := c.ListCertificates(ctx)  // Active, DNSNames(), ValidTo, ...
+c.SetCertificateActive(ctx, cert.ID, false) // back to the router's own certificate
+c.DeleteCertificate(ctx, cert.ID)
+```
+
 ## Things to know about the router
 
 These are behaviours of the router itself, found while building drctl and the provider:
@@ -334,6 +357,14 @@ These are behaviours of the router itself, found while building drctl and the pr
   and `check.DomainName`, and `unifi.DNSFields` / `unifi.NTPFields` to build updates.
 - **Propagation.** Changes reach the router's DNS and DHCP server (dnsmasq) about
   10–20 seconds after the API call returns.
+- **Certificates** are UniFi OS's (`/api/userCertificates`), not the Network
+  application's. Only the **Owner** and **Super Administrators** may use them: an
+  Administrator, or a custom role such as full Network access, gets HTTP 403. The router refuses a certificate
+  without a host name in its Common Name or DNS names, an expired one, a key that isn't
+  the certificate's, keys other than RSA and EC, and a second certificate with the same
+  name or fingerprint (errors `USER_CERTIFICATE_*`). Fetching one certificate by ID
+  returns its **private key**, so `FindCertificate` searches the list (which doesn't)
+  instead. Deleting the active certificate switches back to the router's own.
 - This is the Network application's internal, undocumented API, the one its web UI
   uses. A UniFi Network update could change it.
 
