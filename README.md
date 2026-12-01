@@ -206,6 +206,22 @@ c.SetCertificateActive(ctx, cert.ID, false) // back to the router's own certific
 c.DeleteCertificate(ctx, cert.ID)
 ```
 
+Once the router serves a certificate from your CA, clients can verify it instead of
+skipping the check, even on machines that don't trust the CA:
+
+```go
+ca, _ := os.ReadFile("ca.crt") // the CA's certificate (public), not its key
+c, err := unifi.New(unifi.Config{
+	Host:      "gw.home.internal", // a name or address the router's certificate covers
+	Username:  "admin",
+	Password:  os.Getenv("UNIFI_PASS"),
+	CACertPEM: ca, // verify against this CA only; InsecureSkipVerify is ignored
+})
+```
+
+A router certificate the CA didn't sign, or an address it doesn't cover, is then an error
+that says which.
+
 ## Things to know about the router
 
 These are behaviours of the router itself, found while building drctl and the provider:
