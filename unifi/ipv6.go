@@ -41,7 +41,8 @@ type WANIPv6 struct {
 	Mode       string `json:"wan_type_v6"`              // IPv6Off, IPv6DHCPv6, IPv6SLAAC or IPv6Static
 	Delegation string `json:"ipv6_wan_delegation_type"` // DelegationPD, DelegationSingle or DelegationNone
 	// The prefix size to ask the provider for, 48 to 64, unless
-	// PDSizeAuto (take what it gives).
+	// PDSizeAuto (take what it gives). It is only a request: the provider
+	// may delegate another size, and the router doesn't report what it got.
 	PDSizeAuto bool   `json:"wan_dhcpv6_pd_size_auto"`
 	PDSize     Number `json:"wan_dhcpv6_pd_size"`
 	// DNS servers for the router itself over IPv6: "auto" (from the
