@@ -31,6 +31,9 @@ type WAN struct {
 	FailoverPriority  int    `json:"wan_failover_priority"`
 	LoadBalanceType   string `json:"wan_load_balance_type"`
 	LoadBalanceWeight int    `json:"wan_load_balance_weight"`
+
+	// IPv6 settings (IPv6On, Fields for UpdateWAN).
+	WANIPv6
 }
 
 // ListWANs returns the internet connections, primary first.
@@ -90,6 +93,7 @@ type WANLink struct {
 	Interface    string
 	Up           bool
 	IP           string
+	IPv6         []string // global IPv6 addresses, if the connection has IPv6
 }
 
 type rawGateway struct {
@@ -113,10 +117,11 @@ type rawGateway struct {
 }
 
 type rawWANLink struct {
-	Iface string `json:"ifname"`
-	Name  string `json:"name"`
-	Up    bool   `json:"up"`
-	IP    string `json:"ip"`
+	Iface string   `json:"ifname"`
+	Name  string   `json:"name"`
+	Up    bool     `json:"up"`
+	IP    string   `json:"ip"`
+	IPv6  []string `json:"ipv6"`
 }
 
 func (c *Client) gateway(ctx context.Context) (rawGateway, error) {
@@ -160,7 +165,7 @@ func (c *Client) Ports(ctx context.Context) ([]Port, []WANLink, error) {
 			iface = l.Name
 		}
 		if iface != "" {
-			links = append(links, WANLink{NetworkGroup: group, Interface: iface, Up: l.Up, IP: l.IP})
+			links = append(links, WANLink{NetworkGroup: group, Interface: iface, Up: l.Up, IP: l.IP, IPv6: globalIPv6(l.IPv6)})
 		}
 	}
 	sort.Slice(links, func(i, j int) bool { return links[i].NetworkGroup < links[j].NetworkGroup })

@@ -109,6 +109,9 @@ type Network struct {
 	NTPEnabled bool   `json:"dhcpd_ntp_enabled"`
 	NTP1       string `json:"dhcpd_ntp_1"`
 	NTP2       string `json:"dhcpd_ntp_2"`
+
+	// IPv6 settings (IPv6On, Fields for UpdateNetwork).
+	NetworkIPv6
 }
 
 // DefaultLeaseTime is the router's DHCP lease time when none is set.

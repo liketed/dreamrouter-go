@@ -148,13 +148,14 @@ type rawSysinfo struct {
 }
 
 type rawPort struct {
-	Name         string  `json:"name"`
-	IP           string  `json:"ip"`
-	Up           bool    `json:"up"`
-	Speed        int     `json:"speed"`
-	Latency      flexNum `json:"latency"`
-	PortIdx      int     `json:"port_idx"`
-	Availability flexNum `json:"availability"`
+	Name         string   `json:"name"`
+	IP           string   `json:"ip"`
+	Up           bool     `json:"up"`
+	Speed        int      `json:"speed"`
+	Latency      flexNum  `json:"latency"`
+	PortIdx      int      `json:"port_idx"`
+	Availability flexNum  `json:"availability"`
+	IPv6         []string `json:"ipv6"`
 }
 
 // rawUplink is the connection traffic goes out through. On a Dream Router 7
@@ -210,10 +211,11 @@ type rawDevice struct {
 		Type  string  `json:"type"`
 		Value flexNum `json:"value"`
 	} `json:"temperatures"`
-	Uplink    rawUplink `json:"uplink"`
-	WAN1      rawPort   `json:"wan1"`
-	WAN2      rawPort   `json:"wan2"`
-	SpeedTest struct {
+	Uplink       rawUplink         `json:"uplink"`
+	NetworkTable []rawNetworkTable `json:"network_table"`
+	WAN1         rawPort           `json:"wan1"`
+	WAN2         rawPort           `json:"wan2"`
+	SpeedTest    struct {
 		RunDate      flexNum `json:"rundate"`
 		XputDownload flexNum `json:"xput_download"`
 		XputUpload   flexNum `json:"xput_upload"`
@@ -323,7 +325,7 @@ func (c *Client) GetStatus(ctx context.Context) (Status, error) {
 		}
 		for group, l := range map[string]rawPort{"WAN": d.WAN1, "WAN2": d.WAN2} {
 			if l.Name != "" {
-				s.WANs = append(s.WANs, WANLink{NetworkGroup: group, Interface: l.Name, Up: l.Up, IP: l.IP})
+				s.WANs = append(s.WANs, WANLink{NetworkGroup: group, Interface: l.Name, Up: l.Up, IP: l.IP, IPv6: globalIPv6(l.IPv6)})
 			}
 		}
 		sort.Slice(s.WANs, func(i, j int) bool { return s.WANs[i].NetworkGroup < s.WANs[j].NetworkGroup })

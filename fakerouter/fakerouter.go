@@ -727,6 +727,7 @@ func (r *Router) devicesLocked() []map[string]any {
 				ports = append(ports, map[string]any{"port_idx": p.idx, "name": p.name, "ifname": p.iface, "media": p.media, "up": r.portLinks[p.iface], "speed": speed})
 			}
 			c["ethernet_overrides"], c["port_table"] = overrides, ports
+			c["network_table"] = r.networkTableLocked()
 			for group, key := range map[string]string{"WAN": "wan1", "WAN2": "wan2"} {
 				iface, up := r.wanUpLocked(group)
 				link := map[string]any{"name": iface, "ifname": iface, "up": up, "speed": 2500}
@@ -746,6 +747,11 @@ func (r *Router) devicesLocked() []map[string]any {
 							}
 						}
 					}
+				}
+				if addrs := r.wanIPv6Locked(group, up); addrs != nil {
+					link["ipv6"] = addrs
+				} else {
+					link["ipv6"] = nil
 				}
 				c[key] = link
 			}
@@ -2119,6 +2125,10 @@ func (r *Router) networkItem(w http.ResponseWriter, req *http.Request) {
 		}
 		if v, ok := fields["domain_name"].(string); ok && strings.ContainsAny(v, " ,") {
 			classicErr(w, http.StatusBadRequest, "api.err.InvalidPayload")
+			return
+		}
+		if code := r.fakeIPv6InvalidLocked(id, updated); code != "" {
+			classicErr(w, http.StatusBadRequest, code)
 			return
 		}
 		if updated["purpose"] == "wan" {
