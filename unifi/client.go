@@ -429,6 +429,34 @@ func parseError(method, path string, status int, raw []byte) error {
 	return e
 }
 
+// IPv6 error codes, found in the Network application.
+const (
+	CodePDRequiresDHCPv6WAN = "api.err.PdRequiresDhcpv6Wan"
+	CodePDPrefixIDUsed      = "api.err.PdPrefixIdUsed"
+	CodePDPrefixIDInvalid   = "api.err.PdPrefixIdInvalid"
+	CodeInvalidWANPDSize    = "api.err.InvalidWanPdSize"
+)
+
+var ipv6ErrorText = map[string]string{
+	CodePDRequiresDHCPv6WAN:                    "a network can use a connection's delegated prefix only if the connection gets IPv6 by DHCPv6",
+	"api.err.PdRequiresAssignedDhcpv6Wan":      "the connection must delegate its prefix to networks (delegation \"pd\") for a network to use it",
+	CodePDPrefixIDUsed:                         "another network already uses this prefix ID on the connection",
+	CodePDPrefixIDInvalid:                      "the prefix ID is not valid for the delegated prefix (e.g. 0 to ff for a /56)",
+	"api.err.WanPdPrefixIdUsedInNetworkConf":   "a network uses this connection's delegated prefix; change that network first",
+	"api.err.InvalidWanNetworkConfForPdConfig": "the connection's IPv6 settings don't allow prefix delegation",
+	CodeInvalidWANPDSize:                       "the prefix size must be from 48 to 64",
+	"api.err.GatewayRequiredForPdConfig":       "prefix delegation needs a gateway",
+	"api.err.InvalidIpv6Subnet":                "not a valid IPv6 subnet",
+	"api.err.InvalidIpv6Addr":                  "not a valid IPv6 address",
+	"api.err.NotDeployableIPv6Subnet":          "the router can't use this IPv6 subnet",
+	"api.err.InvalidSlaacPrefixLength":         "SLAAC needs a /64",
+	"api.err.InvalidDHCPv6Range":               "the DHCPv6 range must be inside the network's /64, start before it ends",
+	"api.err.MtuTooSmallForIpv6":               "IPv6 needs an MTU of at least 1280",
+	"api.err.MssClampValueTooSmallForIpv6":     "the IPv6 MSS clamp value is too small",
+	"api.err.Ipv6NexthopRequiresIpv6Subnet":    "an IPv6 next hop needs an IPv6 destination",
+	"api.err.SubnetSupernetPrefixMismatch":     "the subnet isn't inside its prefix",
+}
+
 // describeCode turns the classic API's bare error codes into readable text.
 func describeCode(code string) string {
 	switch code {
@@ -472,6 +500,9 @@ func describeCode(code string) string {
 		return "the port and forward port ranges must be the same size"
 	case CodeRADIUSServerNotEnabled:
 		return "the router's RADIUS server must be enabled first, for the VPN server's local users"
+	}
+	if d, ok := ipv6ErrorText[code]; ok {
+		return d
 	}
 	return code
 }
