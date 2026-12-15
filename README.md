@@ -222,6 +222,31 @@ c, err := unifi.New(unifi.Config{
 A router certificate the CA didn't sign, or an address it doesn't cover, is then an error
 that says which.
 
+### IPv6
+
+Give an internet connection IPv6 with prefix delegation, then a network a /64 of it:
+
+```go
+wans, _ := c.ListWANs(ctx)
+w := wans[1] // e.g. Internet 2
+v6 := unifi.WANIPv6{Mode: unifi.IPv6DHCPv6, Delegation: unifi.DelegationPD, PDSizeAuto: true}
+if err := check.WANIPv6(&v6); err != nil {
+	log.Fatal(err)
+}
+c.UpdateWAN(ctx, w.ID, v6.Fields()) // the connection reconnects
+
+networks, _ := c.ListNetworks(ctx)
+wans, _ = c.ListWANs(ctx)
+lan := networks[0]
+v := unifi.NetworkIPv6{IPv6Type: unifi.LANIPv6PD, PDInterface: unifi.WANInterfaceName(w.NetworkGroup), PDPrefixIDAuto: true}
+if err := check.NetworkIPv6(&v, lan.ID, networks, wans); err != nil {
+	log.Fatal(err) // e.g. the connection doesn't delegate its prefix, or the prefix ID is taken
+}
+c.UpdateNetwork(ctx, lan.ID, v.Fields())
+
+wanV6, lanV6, _ := c.IPv6Status(ctx) // live: {"WAN2": ["2001:db8:2200::"]}, [{Default [2001:db8:2200::1/64] ...}]
+```
+
 ## Things to know about the router
 
 These are behaviours of the router itself, found while building drctl and the provider:
@@ -373,6 +398,15 @@ These are behaviours of the router itself, found while building drctl and the pr
   and `check.DomainName`, and `unifi.DNSFields` / `unifi.NTPFields` to build updates.
 - **Propagation.** Changes reach the router's DNS and DHCP server (dnsmasq) about
   10–20 seconds after the API call returns.
+- **IPv6** lives in the same `networkconf` entries: `wan_type_v6`,
+  `ipv6_wan_delegation_type`, `wan_dhcpv6_pd_size(_auto)` on connections, and
+  `ipv6_interface_type`, `ipv6_pd_interface`, `ipv6_pd_prefixid(_auto_enabled)` on
+  networks. The live state is in `stat/device`: `wanN.ipv6` (the connection's addresses)
+  and `network_table[].ipv6_subnets` (each network's /64; its prefix ID is a number
+  there and a hex string in the settings). The delegated prefix itself (e.g. a /56) isn't
+  reported. The router checks IPv6 itself with `api.err.Pd*` codes, e.g. a network can't
+  use a prefix unless its connection gets IPv6 by DHCPv6 (`PdRequiresDhcpv6Wan`).
+  Changing a connection's IPv6 makes it reconnect (PPPoE restarts with `+ipv6`).
 - **Certificates** are UniFi OS's (`/api/userCertificates`), not the Network
   application's. Only the **Owner** and **Super Administrators** may use them: an
   Administrator, or a custom role such as full Network access, gets HTTP 403. The router refuses a certificate
